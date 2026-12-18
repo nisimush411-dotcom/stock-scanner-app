@@ -19,6 +19,9 @@ header .sub { font-size:.8rem; opacity:.85; }
 nav { display:flex; gap:6px; margin-top:10px; }
 nav button { flex:1; border:0; padding:8px 4px; border-radius:10px; background:rgba(255,255,255,.15); color:#fff; font:inherit; font-size:.9rem; }
 nav button.on { background:#fff; color:var(--brand); font-weight:700; }
+.modesw { display:flex; gap:6px; justify-content:flex-start; margin:4px 0 8px; }
+.modesw button.mode { font:inherit; font-size:.8rem; padding:4px 12px; border-radius:999px; border:1px solid var(--line); background:transparent; color:inherit; }
+.modesw button.mode.on { background:var(--brand); color:#fff; border-color:transparent; }
 main { padding:12px; max-width:720px; margin:0 auto; }
 .card { background:var(--card); border:1px solid var(--line); border-radius:14px; padding:12px 14px; margin-bottom:10px; }
 .row { display:flex; align-items:center; justify-content:space-between; gap:8px; cursor:pointer; }
@@ -162,6 +165,16 @@ function tvLink(r) {
   return "https://www.tradingview.com/chart/?symbol=" + encodeURIComponent(s);
 }
 
+let CHART_MODE = (() => { try { return localStorage.getItem("chartMode") || "candles"; } catch (e) { return "candles"; } })();
+// the chart with a candles / line switch; the choice is remembered on the phone
+function chartBox(c) {
+  const box = h("div", {});
+  const draw = () => { const g = chartSvg(c); box.replaceChildren(...(g ? [g] : []), sw); };
+  const btn = (m, t) => { const b = h("button", { type: "button", class: "mode" + (CHART_MODE === m ? " on" : ""), text: t }); b.addEventListener("click", () => { CHART_MODE = m; try { localStorage.setItem("chartMode", m); } catch (e) {} sw.querySelectorAll("button").forEach((x) => x.classList.toggle("on", x === b)); draw(); }); return b; };
+  const sw = h("div", { class: "modesw" }, btn("candles", "נרות"), btn("line", "קו"));
+  draw();
+  return box;
+}
 function chartSvg(c) {
   const closes = (c && c.closes) || [];
   if (closes.length < 3) return null;
@@ -199,7 +212,7 @@ function chartSvg(c) {
   if (c.resistance != null) {
     g.append(svg("line", { x1: L, x2: W - R, y1: y(c.resistance), y2: y(c.resistance), stroke: "#a8823a", "stroke-width": 1.1, "stroke-dasharray": "4 3" }));
   }
-  if (ohlc) {
+  if (ohlc && CHART_MODE !== "line") {
     const bw = Math.max(1.2, Math.min(6, slot * 0.64));
     for (let i = 0; i < n; i++) {
       const up = closes[i] >= c.open[i], col = up ? "#0e7a4f" : "#b3261e";
@@ -262,21 +275,27 @@ function stockCard(r) {
     h("a", { class: "btn tvbtn", href: tvLink(r), target: "_blank", rel: "noopener",
              text: "↗ פתח את " + r.symbol + " ב-TradingView" }),
     plan ? [kv("כניסה", fmt(plan.entry)), kv("סטופ", fmt(plan.stop) + " (" + fmt(plan.risk_pct, 1) + "%)", "neg"),
-            kv("יעד", fmt(plan.target) + " (+" + fmt(plan.reward_pct, 1) + "%)", "pos"),
+            plan.exit_ma ? kv("יציאה", "אחרי סגירה " + (plan.side === "short" ? "מתחת לממוצע" : "מעל הממוצע") + " של " + plan.exit_ma + " ימים, בפתיחה למחרת", "pos")
+              : kv("יעד", fmt(plan.target) + " (+" + fmt(plan.reward_pct, 1) + "%)", "pos"),
             kv("גודל פוזיציה מומלץ", plan.size_pct != null ? fmt(plan.size_pct, 0) + "% מההון" : "—")] : null,
     r.verified ? kv("אימות מחיר", r.verified.text, r.verified.status === "mismatch" ? "neg" : "") : null,
-    kv("פריצה", (r.breakout_date || "—") + " · " + fmt(r.breakout_pct, 1) + "% מעל ההתנגדות"),
-    kv("עכשיו מול ההתנגדות", fmt(r.now_pct, 1) + "%"),
-    kv("יחס ווליום", r.vol_ratio != null ? "×" + fmt(r.vol_ratio, 1) : "—"),
-    kv("בסיס", r.base_weeks != null ? r.base_weeks + " שבועות" : "—"),
+    r.pb && r.engine && r.engine !== "pullback" ? [kv("מצב", (r.group === "short" ? "שורט: " : "לונג: ") + "המנוע מצא היום עסקה")] :
+    r.pb && r.group === "base" ? [kv("דשדוש", r.pb.days + " ימי מסחר, עומק " + fmt(r.pb.depth_pct, 1) + "%")] :
+    r.pb ? [kv("מצב", (r.group === "short" ? "שורט: " : "") + (r.pb.state === "rebound" ? (r.group === "short" ? "חזרה לירידה אחרי תיקון" : "חזרה לעלייה אחרי תיקון") : "בתיקון עכשיו")),
+            kv("תיקון", r.pb.down_days + " ימי ירידה, עומק " + fmt(r.pb.depth_pct, 1) + "%"),
+            kv("גרף חודשי", "ירוקים " + r.pb.monthly.green + " · סגירות עולות " + r.pb.monthly.closes + " · שיאים ושפלים " + r.pb.monthly.hhhl)]
+         : [kv("פריצה", (r.breakout_date || "—") + " · " + fmt(r.breakout_pct, 1) + "% מעל ההתנגדות"),
+            kv("עכשיו מול ההתנגדות", fmt(r.now_pct, 1) + "%"),
+            kv("יחס ווליום", r.vol_ratio != null ? "×" + fmt(r.vol_ratio, 1) : "—"),
+            kv("בסיס", r.base_weeks != null ? r.base_weeks + " שבועות" : "—")],
     r.sector ? kv("ענף", r.sector) : null,
     r.next_earnings_date ? kv("דוח הבא", r.next_earnings_date) : null,
-    chartSvg(r.chart),
-    h("div", { class: "muted", text: "כל נר = יום מסחר (ירוק עלה, אדום ירד) · אזור זהב = הבסיס · קו מקווקו = התנגדות · קו אנכי = יום הפריצה · למטה: נפח" + (r.chart && r.chart.source ? " · מקור: " + r.chart.source : "") }),
+    chartBox(r.chart),
+    h("div", { class: "muted", text: (r.pb ? "כל נר = יום מסחר (ירוק עלה, אדום ירד) · אזור זהב = התיקון · קו מקווקו = השיא לפני התיקון · למטה: נפח" : "כל נר = יום מסחר (ירוק עלה, אדום ירד) · אזור זהב = הבסיס · קו מקווקו = התנגדות · קו אנכי = יום הפריצה · למטה: נפח") + (r.chart && r.chart.source ? " · מקור: " + r.chart.source : "") }),
     r.trend ? h("div", { class: "muted", text: "מגמה ראשית ב-" + r.trend.years + " שנים: קו המגמה " + (r.trend.pct >= 0 ? "עלה " : "ירד ") + Math.abs(r.trend.pct).toFixed(0) + "%" }) : null,
     r.trend ? trendSvg(r.trend) : null,
     fundsBox(r),
-    h("div", { class: "sec", text: "הפילטרים" }),
+    (r.filters || []).length ? h("div", { class: "sec", text: "הפילטרים" }) : null,
     h("div", { class: "flist" }, (r.filters || []).map((f) => {
       const ic = { pass: "✓", near: "≈", fail: "✗", na: "–" }[f.status] || "–";
       return h("div", { class: "f " + f.status }, h("span", { class: "ic", text: ic }),
@@ -288,8 +307,9 @@ function stockCard(r) {
       ...(r.indices || []).map((i) => h("span", { class: "tag idx-" + i, text: LABELS[i] || i })),
       r.verified && r.verified.status !== "unverified" ? h("span", { class: "tag ver-" + r.verified.status, text: r.verified.status === "ok" ? "✓ אומת" : "⚠ לא תואם" }) : null,
       r.is_new ? h("span", { class: "tag new", text: "חדש" }) : null,
+      r.hot ? h("span", { class: "tag new", text: "🔥 חמה" }) : null,
       r.name ? h("span", { class: "name", text: r.name }) : null),
-    h("div", { class: "score", text: String(Math.floor(r.score + 1e-9)) })), detail);
+    h("div", { class: "score", text: r.overall && r.overall.score != null ? String(r.overall.score) : String(Math.floor(r.score + 1e-9)) })), detail);
   return card;
 }
 
@@ -299,6 +319,16 @@ function board() {
   if (!run) return [h("div", { class: "card", text: "עדיין אין סריקה. הרץ סריקה ראשונה ב-GitHub." })];
   const age = Math.floor((Date.now() - Date.parse(DATA.generated)) / 3600000);
   if (age > 72) out.push(h("div", { class: "card stale", text: "הנתונים ישנים (" + Math.floor(age / 24) + " ימים). בדוק שהסריקה בענן רצה." }));
+  if (DATA.sections) {
+    // 2.89: the correction mode - the day's trades by engine and side, as in the summary message
+    for (const sec of DATA.sections) {
+      const rows = sec.rows.map((k) => DATA.rows[k]).filter(Boolean);
+      if (!rows.length) continue;
+      out.push(h("h2", { text: sec.title + " (" + rows.length + ")" }), ...rows.map(stockCard));
+    }
+    if (out.length === (age > 72 ? 1 : 0)) out.push(h("div", { class: "card", text: "הסריקה האחרונה לא מצאה היום עסקאות." }));
+    return out;
+  }
   for (const t of DATA.tiers) {
     const rows = DATA.rows.filter((r) => r.tier === t.id);
     if (!rows.length) continue;
