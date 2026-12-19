@@ -6844,11 +6844,15 @@
     return out;
   }
   function soundCard(d) {
-    d.sound = Object.assign({ hot: true, min_overall: 80 }, d.sound || {});
+    d.sound = Object.assign({ hot: true, min_overall: 80, very_hot: true }, d.sound || {});
     const out = [];
     out.push(h("div", { class: "card", "data-help": "eng-sound" }, h("h2", { text: "צלצול לעסקאות חמות" }),
       h("p", { class: "hint", text: "עסקה חמה: העסקה הכי טובה של האסטרטגיה (הרמה הראשונה בלונג, או שורט שמתאים), או ציון כללי מעל הסף. כל עסקה חמה חדשה מקבלת התראה משלה בטלפון, ובאפליקציה הפתוחה נשמע צלצול." }),
       h("label", { class: "chk" }, h("input", { type: "checkbox", checked: !!d.sound.hot, onchange: (ev) => { d.sound.hot = ev.target.checked; } }), " התראה וצלצול לעסקאות חמות"),
+      // 2.103, user 2026-12-18: a really hot trade whose price walks its way now comes with a sound, by default
+      helpOn(h("label", { class: "chk" }, h("input", { type: "checkbox", checked: d.sound.very_hot !== false, onchange: (ev) => { d.sound.very_hot = ev.target.checked; } }),
+        " 🔥🔥 התראה עם צליל לעסקה חמה מאוד, כשהמחיר הולך בכיוון העסקה"), "very-hot"),
+      h("p", { class: "hint", text: "עסקה חמה מאוד: חמה בשני התנאים יחד (העסקה הכי טובה של האסטרטגיה וגם ציון כללי מעל הסף), בלי הערת זהירות, וביום המסחר שאחרי האיתות המחיר עכשיו מעל הפתיחה ומעל הסגירה של אתמול בלונג (מתחת לשתיהן בשורט), עוד לא בסטופ ולא ביעד. נבדק בבדיקות השעתיות במהלך המסחר, וכל עסקה פעם אחת." }),
       h("div", { class: "fields" }, helpOn(field("ציון כללי מינימלי", numInput(d.sound, "min_overall", { min: 50, max: 100, step: 5 })), "eng-sound",
         "ציון כללי מינימלי: " + d.sound.min_overall + ". עסקה עם ציון כולל כזה ומעלה נחשבת חמה. מנוע אחד לבד מגיע לכל היותר ל-75, ולכן ב-80 צריך שני מנועים שמצאו את אותה מניה, או את העסקה הכי טובה של תיקון וחזרה. 70 = יותר צלצולים, 90 = רק המקרים החזקים מאוד.")),
       h("div", { class: "actions" }, h("button", { type: "button", class: "btn small", text: "🔔 נסה את הצלצול", onclick: () => ring() }))));
@@ -7075,7 +7079,7 @@
         chk("portfolio_alerts", "להתריע על העסקאות שלי: סטופ קרוב, סטופ הופעל, יעד הושג", true))));
 
     // alerts during the trading day, sent from the cloud
-    nt.alerts = Object.assign({ enabled: false, long: true, short: true, sim: true, portfolio: true, watch_drop: true, drop_pct: 5, min_cap_musd: 0, max_items: 8, every_minutes: 60, watch_price: true, sim_weekly: true, from: "", to: "" }, nt.alerts || {});
+    nt.alerts = Object.assign({ enabled: false, long: true, short: true, sim: true, portfolio: true, watch_drop: true, drop_pct: 5, min_cap_musd: 0, max_items: 8, every_minutes: 60, watch_price: true, sim_weekly: true, daily_summary: true, daily_time: "23:45", from: "", to: "" }, nt.alerts || {});
     const onPhone = !!S.state.android;
     const al = nt.alerts;
     const achk = (key, label) => h("label", { class: "chk" }, h("input", { type: "checkbox", checked: !!al[key], onchange: (ev) => { al[key] = ev.target.checked; } }), label);
@@ -7116,7 +7120,8 @@
         achk("portfolio", "התיק שלי: סטופ קרוב, סטופ הופעל, יעד הושג"),
         achk("watch_drop", "רשימת המעקב: ירידה חדה היום"),
         achk("watch_price", "רשימת המעקב: המחיר עבר רמה שקבעתי (בלשונית רשימת מעקב)"),
-        onPhone ? achk("sim_weekly", "סיכום שבועי של הסימולטור, בשישי בלילה אחרי סגירת וול סטריט (נשלח כשהבדיקות כאן או הסריקה היומית האוטומטית פעילות)") : null),
+        onPhone ? achk("sim_weekly", "סיכום שבועי של הסימולטור, בשישי בלילה אחרי סגירת וול סטריט (נשלח כשהבדיקות כאן או הסריקה היומית האוטומטית פעילות)") : null,
+        achk("daily_summary", "סיכום יומי בכל יום מסחר מ-23:45: מה נכנס ויצא בסימולטור, מה עבד ומה לא, והסריקה של היום (נשלח כשהבדיקות כאן או הסריקה היומית האוטומטית פעילות)")),
       h("div", { class: "fields" },
         field("ירידה חדה: לפחות %", anum("drop_pct")),
         field("רק מניות עם שווי שוק מעל (מיליון $, 0 = הכל)", anum("min_cap_musd", 110)),
@@ -7747,7 +7752,7 @@
     b.hidden = !n;
     b.textContent = n > 99 ? "99+" : String(n || "");
   }
-  const ALERT_ICON = { hot: "🔥", price: "🎯", news: "📰", trade: "📈", drop: "📉", sim: "🧪", win: "🏆", improve: "💡", alert: "🔔", summary: "📋", forward: "🔭", weekly: "🗓", app: "⬇" };
+  const ALERT_ICON = { hot: "🔥", price: "🎯", news: "📰", trade: "📈", drop: "📉", sim: "🧪", win: "🏆", improve: "💡", alert: "🔔", summary: "📋", forward: "🔭", weekly: "🗓", daily: "📅", app: "⬇" };
   function alertWhen(iso) {
     try {
       const d = new Date(iso);
@@ -7781,6 +7786,7 @@
     ["trade", "עסקאות מתהוות", "📈", ["trade"]],
     ["price", "רמות מחיר", "🎯", ["price", "drop"]],
     ["sim", "סימולטור", "🧪", ["sim", "win", "improve"]],
+    ["daily", "סיכום יומי", "📅", ["daily"]],
     ["news", "חדשות", "📰", ["news"]],
     ["general", "סיכומים ועדכונים", "📋", ["summary", "forward", "weekly", "app", "alert"]]];
   const ALERT_GROUP_SAY = {
@@ -7790,7 +7796,36 @@
     price: "רמות מחיר: מניה מרשימת המעקב שעלתה מעל רמה או ירדה מתחת לרמה שקבעת לה, וירידות חדות.",
     sim: "סימולטור: עסקה בסימולטור שנפתחה, נסגרה, הגיעה לסטופ או ליעד, או שצריך למכור אותה מחר בפתיחה.",
     news: "חדשות: ידיעה חדשה על מניה שנמצאת ברשימות שלך.",
-    general: "סיכומים ועדכונים: סיכום הסריקה, המעקב קדימה, הסיכום השבועי ועדכוני האפליקציה. לא קשורים למניה אחת." };
+    general: "סיכומים ועדכונים: סיכום הסריקה, המעקב קדימה, הסיכום השבועי ועדכוני האפליקציה. לא קשורים למניה אחת.",
+    daily: "סיכום יומי: בכל יום מסחר מ-23:45, מה קרה בסימולטור (מה נכנס, מה יצא, מה עבד ומה לא, מה פתוח) והסריקה של היום. כל יום נשמר כאן שנה אחורה." };
+  // 2.101, user 2026-12-18: "a daily summary at the close of trading, 23:45, a notification plus its content in the
+  // app, in a tab of its own called daily summary, where every day's summary stays: what happened that day in the
+  // simulator, which trades went in, which went out, what worked, what did not; and more from the daily scan".
+  function dailyBoard() {
+    const box = h("div", { class: "dailyboard", "data-help": "daily-summary" }, h("div", { class: "card" }, h("p", { class: "muted", text: "טוען את הסיכומים..." })));
+    const draw = (items) => {
+      const make = h("button", { type: "button", class: "btn small", text: "הכן את הסיכום של היום עכשיו", "data-help": "daily-summary",
+        onclick: async (ev) => {
+          ev.currentTarget.disabled = true;
+          try { const res = await api("/api/daily/make", {}); if (res && res.ok) { toast(res.message); draw(res.items || []); } else toast((res && res.message) || "הסיכום לא הוכן.", true); }
+          catch (e) { toast("הסיכום לא הוכן. " + (e.message || ""), true); }
+        } });
+      const top = h("div", { class: "card" },
+        h("h2", { text: "📅 סיכום יומי" }),
+        h("p", { class: "hint", text: "בכל יום מסחר (שני עד שישי) מ-23:45, אחרי הסגירה בוול סטריט: התראה לטלפון, והסיכום המלא כאן. כל יום נשמר שנה אחורה. אם הסריקה היומית רצה באותה שעה, הסיכום מגיע מיד אחריה." }),
+        h("div", { class: "actions" }, make));
+      const cards = items.map((s, k) => {
+        const det = h("details", { class: "card dailycard", open: k === 0 ? true : null },
+          h("summary", {}, h("b", { text: s.title || s.day }), h("div", { class: "muted small", text: "בסימולטור: " + (s.short || "") })),
+          ...(s.sections || []).map(([title, lines]) => h("div", { class: "dailysec" }, h("h3", { text: title }),
+            h("ul", {}, ...(lines || []).map((l) => h("li", { class: /^✓/.test(l) ? "up" : /^✗/.test(l) ? "neg" : "", text: l }))))));
+        return det;
+      });
+      box.replaceChildren(top, ...(cards.length ? cards : [h("div", { class: "card empty" }, h("p", { text: "עוד אין סיכומים. הסיכום הראשון יגיע הערב ב-23:45, או בכפתור למעלה." }))]));
+    };
+    api("/api/daily").then((res) => draw((res && res.items) || [])).catch((e) => box.replaceChildren(h("div", { class: "banner error" }, h("span", { text: "טעינת הסיכומים נכשלה: " + e.message }))));
+    return box;
+  }
   function alertGroupOf(it) {
     for (const [k, _t, _i, kinds] of ALERT_GROUPS) if (kinds && kinds.includes(it.kind)) return k;
     return "general";
@@ -7895,12 +7930,20 @@
       "data-say": "מסמן כנקראו את " + unreadShown.length + " ההתראות החדשות שמוצגות עכשיו, בלשונית ובצד שבחרת. התראות בלשוניות אחרות נשארות חדשות.",
       text: "✓ סמן " + unreadShown.length + " כנקראו", onclick: () => alertsRead(unreadShown.map((x) => x.id)) }) : null;
     const head = h("div", { class: "card" }, helpOn(h("h2", { text: "התראות" }), "alerts-board"),
-      h("p", { class: "hint", text: "כל ההתראות שהתוכנה שלחה לטלפון נשמרות כאן, גם אם מחקת אותן מהבאנר של הטלפון, 90 יום אחורה. בחר סוג, ואם רוצים גם לונג או שורט. התראה שעוד לא קראת מסומנת בנקודה ובמסגרת. נגיעה בה מסמנת אותה כנקראה." }),
+      h("p", { class: "hint", text: "כל ההתראות שהתוכנה שלחה לטלפון נשמרות כאן, גם אם מחקת אותן מהבאנר של הטלפון, 90 יום אחורה. בחר סוג, ואם רוצים גם לונג או שורט. התראה שעוד לא קראת מסומנת בנקודה ובמסגרת. מספיק שהיא עברה על המסך, גם רק בגלילה, והיא מסומנת כנקראה." }),
       h("p", { class: "small alertsum", "data-help": "alerts-read", "data-say": "סך הכל " + all.length + " התראות, ומתוכן " + totalUnread + " שעוד לא נקראו. אותו מספר מופיע ליד הלשונית התראות בראש המסך." },
         h("b", { text: "סך הכל: " }), num(String(all.length)), " התראות", totalUnread ? [", ", h("b", { class: "unread-n", text: totalUnread + " לא נקראו" })] : ", כולן נקראו"),
       groupTabs,
-      h("div", { class: "actions alertactions" }, sideSeg, search, markBtn));
+      g === "daily" ? null : h("div", { class: "actions alertactions" }, sideSeg, search, markBtn));   // 2.101: a summary has no side or stock
     const parts = [head];
+    if (g === "daily") {                      // 2.101: the kept summaries themselves, not only their notifications
+      parts.push(dailyBoard());
+      root.replaceChildren(...parts);
+      alertsBadge(totalUnread);
+      const fresh = all.filter((x) => inGroup(x, "daily") && unreadOf(x)).map((x) => x.id);
+      if (fresh.length) api("/api/alerts/read", { ids: fresh }).then((r) => { alertsBadge((r && r.unread) || 0); if (S.state && S.state.scan) S.state.scan.alerts_unread = (r && r.unread) || 0; }).catch(() => {});
+      return;
+    }
     if (!shown.length) {
       parts.push(h("div", { class: "card empty" }, h("p", { text: q ? "אין התראות שמתאימות לחיפוש." : all.length ? "אין התראות כאן" + (side !== "both" ? " ב" + (side === "long" ? "לונג" : "שורט") : "") + "." : "עוד אין התראות. התראות נוצרות כשהן מופעלות בהגדרות (התראות במהלך היום, רמות מחיר ברשימת המעקב, הסימולטור), וגם אחרי כל סריקה עם תוצאות." })));
       root.replaceChildren(...parts);
@@ -7908,6 +7951,7 @@
       return;
     }
     let day = null, list = null;
+    if (S.alertsIO) S.alertsIO.disconnect();       // the items drawn before are gone; the new ones are watched below
     S.alertOpen = S.alertOpen || new Set();
     S.alertShut = S.alertShut || new Set();
     const firstHot = new Set();
@@ -7915,7 +7959,7 @@
       const d = alertDay(it.at);
       if (d !== day) { day = d; list = h("div", { class: "alertlist" }); parts.push(h("div", { class: "alertday" }, h("h3", { text: d }), list)); }
       const fresh = unreadOf(it);
-      const kind = labels[it.kind] || it.kind;
+      const kind = it.very ? "עסקה חמה מאוד" : labels[it.kind] || it.kind;      // 2.103
       const sd = alertSideOf(it);
       const mk = it.market || (it.symbol ? marketOf(it.symbol) : "US");
       // the full card: open by itself on the newest alert of a stock that is a hot trade in the last scan
@@ -7944,7 +7988,7 @@
           it.symbol ? h("span", { class: "chip", text: kind }) : null,
           sd ? h("span", { class: "chip side-chip " + sd, text: sd === "long" ? "לונג" : "שורט" }) : null,
           it.kind === "price" && it.sound ? h("span", { class: "chip", text: "🔔 עם צליל", "data-help": "alert-sound" }) : null,
-          fresh ? h("span", { class: "chip up", text: "חדש" }) : null,
+          fresh ? h("span", { class: "chip up newchip", text: "חדש" }) : null,
           h("span", { class: "muted small alertwhen num", text: alertWhen(it.at) })),
         it.symbol ? stockMeta(it, "block") : null,
         it.trigger ? h("div", { class: "alerttrigger" }, h("b", { text: "מה הפעיל: " }), it.trigger) : null,
@@ -7960,7 +8004,11 @@
           h("button", { type: "button", class: "btn small", text: "גרף", onclick: () => openExplorer({ symbol: it.symbol, market: mk, name: "" }) })) : null,
         cardBox);
       const item = h("div", { class: "alertitem" + (fresh ? " fresh" : "") + (it.symbol ? "" : " general") + (it.kind === "hot" ? " hot" : "") }, body);
-      if (fresh) item.addEventListener("click", () => { if (item.classList.contains("fresh")) alertsRead([it.id], item); });
+      if (fresh) {
+        item.addEventListener("click", () => { if (item.classList.contains("fresh")) alertsRead([it.id], item); });
+        item.dataset.alertId = String(it.id);
+        alertsWatch(item);
+      }
       list.append(item);
     }
     const y = window.scrollY;
@@ -7971,12 +8019,71 @@
     clearInterval(S.alertsTimer);
     S.alertsTimer = setInterval(() => { if (S.tab !== "alerts") { clearInterval(S.alertsTimer); return; } alertSince(); }, 20000);
   }
+  // 2.102, user 2026-12-18: an alert counts as read once it has been on the screen, even only scrolled past,
+  // without tapping it. The ids go to the app together, and the counts on the tiles are drawn again once the
+  // scrolling stops.
+  // 2.103, user 2026-12-18 (a screen recording: 22 hot trades, scrolled to the end, still 22 new): a hot trade's
+  // alert opens with its full card, many screens tall, and "half of it in view" never came. Now an alert counts
+  // as seen when any part of it crosses the middle of the screen (a thin band there), or when it is whole on the
+  // screen (the last ones, which cannot reach the middle) - whatever its height.
+  const SEEN_MS = 80;
+  function alertsUnmark(el) {
+    el.classList.remove("fresh");
+    for (const x of el.querySelectorAll(".unread-dot, .newchip")) x.remove();
+  }
+  function alertsSeenCheck(el) {
+    const enough = el._inBand || el._whole;
+    if (enough && !el._seenT) el._seenT = setTimeout(() => { el._seenT = null; alertsSeenOne(el); }, SEEN_MS);
+    else if (!enough && el._seenT) { clearTimeout(el._seenT); el._seenT = null; }
+  }
+  function alertsWatch(el) {
+    if (!("IntersectionObserver" in window)) return;
+    if (!S.alertsIO) {
+      S.alertsSeen = new Map();
+      const band = new IntersectionObserver((entries) => {
+        for (const e of entries) { e.target._inBand = e.isIntersecting; alertsSeenCheck(e.target); }
+      }, { rootMargin: "-45% 0px -45% 0px", threshold: 0 });
+      const whole = new IntersectionObserver((entries) => {
+        for (const e of entries) { e.target._whole = e.isIntersecting && e.intersectionRatio >= 0.98; alertsSeenCheck(e.target); }
+      }, { threshold: [0.98, 1] });
+      S.alertsIO = {
+        observe: (x) => { band.observe(x); whole.observe(x); },
+        unobserve: (x) => { band.unobserve(x); whole.unobserve(x); },
+        disconnect: () => { band.disconnect(); whole.disconnect(); },
+      };
+      window.addEventListener("scroll", () => {                          // counts on the tiles: after the scrolling stops
+        if (!S.alertsDirty) return;
+        clearTimeout(S.alertsRT); S.alertsRT = setTimeout(alertsRedraw, 2500);
+      }, { passive: true, capture: true });
+    }
+    S.alertsIO.observe(el);
+  }
+  function alertsSeenOne(el) {
+    if (!el.isConnected || !el.classList.contains("fresh") || S.tab !== "alerts") return;
+    S.alertsIO.unobserve(el);
+    alertsUnmark(el);
+    S.alertsSeen.set(Number(el.dataset.alertId), true);
+    clearTimeout(S.alertsSeenT);
+    S.alertsSeenT = setTimeout(alertsSeenSend, 600);
+  }
+  async function alertsSeenSend() {
+    const ids = [...S.alertsSeen.keys()];
+    S.alertsSeen.clear();
+    if (!ids.length) return;
+    let r;
+    try { r = await api("/api/alerts/read", { ids }); } catch (e) { return; }      // still unread on the app: marked next time
+    alertsBadge(r.unread || 0);
+    if (S.state && S.state.scan) S.state.scan.alerts_unread = r.unread || 0;
+    S.alertsDirty = true;
+    clearTimeout(S.alertsRT); S.alertsRT = setTimeout(alertsRedraw, 2500);
+  }
+  function alertsRedraw() {
+    S.alertsDirty = false;
+    if (S.tab === "alerts") renderAlerts();
+  }
   async function alertsRead(ids, el) {
     if (!ids.length) return;
-    if (el) {                                    // one item: unmark it right away, and keep the screen where it is
-      el.classList.remove("fresh");
-      for (const x of el.querySelectorAll(".unread-dot, .chip.up")) x.remove();
-    }
+    if (el) alertsUnmark(el);                    // one item: unmark it right away, and keep the screen where it is
     let r;
     try { r = await api("/api/alerts/read", { ids }); } catch (e) { toast("הסימון לא נשמר: " + e.message, true); return; }
     alertsBadge(r.unread || 0);
@@ -8052,7 +8159,7 @@
     const snd = ((S.state || {}).settings || {}).sound || {};
     let data;
     try { data = await api("/api/alerts"); } catch (e) { return; }
-    const rings = (data.items || []).filter((x) => x.id && ((x.kind === "hot" && snd.hot !== false) || (x.kind === "price" && x.sound)));
+    const rings = (data.items || []).filter((x) => x.id && ((x.kind === "hot" && (snd.hot !== false || (x.very && snd.very_hot !== false))) || (x.kind === "price" && x.sound)));
     if (!rings.length) return;
     const top = Math.max(...rings.map((x) => x.id));
     let last = 0;

@@ -1622,6 +1622,14 @@ table.bookcmp tr.clickrow:hover td { background: var(--line-2); }
   line-height: 18px; text-align: center; background: var(--neg, #d9534f); color: #fff; font-weight: 700; vertical-align: middle; }
 .linkbtn { background: none; border: 0; padding: 0; color: var(--accent); font: inherit; font-weight: 700; cursor: pointer; text-decoration: underline; text-underline-offset: 3px; }
 .alertday h3 { margin: 18px 2px 8px; font-size: 1rem; color: var(--ink-2); }
+/* 2.101: the daily summary's tab */
+.dailycard summary { cursor: pointer; list-style: revert; }
+.dailycard summary b { font-size: 1.05rem; }
+.dailysec h3 { margin: 12px 0 4px; font-size: .95rem; color: var(--ink-2); }
+.dailysec ul { margin: 0; padding-inline-start: 18px; }
+.dailysec li { margin: 3px 0; line-height: 1.5; overflow-wrap: anywhere; }
+.dailysec li.up { color: var(--up); }
+.dailysec li.neg { color: var(--neg, #b3261e); }
 .alertlist { display: flex; flex-direction: column; gap: 8px; }
 .alertcard { margin-top: 10px; padding-top: 10px; border-top: 1px solid var(--line); cursor: default; min-width: 0; max-width: 100%; }
 .alertcard .chartbox, .alertcard .pbdetail { max-width: 100%; min-width: 0; }
