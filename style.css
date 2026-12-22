@@ -1802,8 +1802,10 @@ table.bookcmp tr.clickrow:hover td { background: var(--line-2); }
 .pp { min-width: 0; }
 .pp b { overflow-wrap: anywhere; line-height: 1.2; }
 @media (max-width: 520px) {
-  .pc-plan { grid-template-columns: repeat(2, minmax(0, 1fr)); }
-  .pp b { font-size: 1rem; }
+  /* 2.105, user 2026-12-19: "shorten the results": the plan in one row of four on the phone too */
+  .pc-plan { grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 4px; }
+  .pp { padding: 5px 6px; }
+  .pp b { font-size: .85rem; }
 }
 
 /* 2.84: the long engines and the short engines, each group with its own tabs */
@@ -1969,3 +1971,43 @@ td.sym .livewarn { display: block; margin-top: 6px; }
 [data-theme="light"] .livewarn.lw-against { background: rgba(220, 38, 38, 0.09); border-inline-start-color: #dc2626; color: #b91c1c; }
 [data-theme="light"] .livewarn.lw-soft { background: rgba(217, 119, 6, 0.10); border-inline-start-color: #d97706; color: #92400e; }
 [data-theme="light"] .livewarn.lw-ok { border-inline-start-color: #16a34a; color: #15803d; }
+
+/* 2.104: when a simulated trade closed, date and hour */
+.sim-when { grid-column: 1 / -1; margin-top: 2px; color: var(--ink-2); }
+.sim-when.up { color: var(--t1); }
+.sim-when.neg { color: var(--neg, #b3261e); }
+
+/* 2.105: one short line for each simulated trade; a tap opens the full card */
+.sim-line { all: unset; box-sizing: border-box; flex: 1; min-width: 0; display: flex; align-items: center; gap: 8px; padding: 11px 14px; cursor: pointer; flex-wrap: wrap; row-gap: 2px; }
+.sim-line:focus-visible { outline: 2px solid var(--focus); outline-offset: -2px; }
+.sim-line .sim-sym { font-size: 16px; }
+.sim-dir { font-weight: 700; }
+.sim-dir.long { color: var(--up, #1a7f52); }
+.sim-dir.short { color: var(--bad); }
+.sim-st { font-size: 12px; padding: 1px 8px; border-radius: 999px; background: var(--line-2); color: var(--ink-2); white-space: nowrap; }
+.sim-st.open, .sim-st.waiting { background: var(--warn-bg); color: var(--warn-ink); }
+.sim-st.good { background: #e3f1ee; color: var(--t1); }
+.sim-st.bad { background: #fbe9e7; color: var(--bad); }
+.sim-bits { font-size: 13px; white-space: nowrap; }
+.sim-chev { margin-inline-start: auto; color: var(--ink-3, #8a979c); transition: transform .15s; }
+.sim-line.on .sim-chev { transform: rotate(180deg); }
+.sim-card .sim-row > .selwrap { margin-top: 12px; }
+.sim-full { border-top: 1px solid var(--line-2); }
+.sim-list .sim-card { margin-bottom: 6px; padding: 0; }
+/* 2.105: the search over the simulator's stocks */
+.simsearch { margin: 0 0 10px; position: relative; }
+.simsearch-row { display: flex; gap: 8px; align-items: center; }
+.simsearch-in { flex: 1; min-width: 0; font-size: 16px; padding: 10px 12px; border-radius: 12px; border: 1px solid var(--line); background: var(--panel); color: var(--ink); }
+.simsearch-sug { display: flex; flex-direction: column; margin-top: 4px; border-radius: 12px; overflow: hidden; }
+.simsearch-sug:empty { display: none; }
+.simsearch-opt { all: unset; cursor: pointer; padding: 9px 12px; background: var(--panel); border-bottom: 1px solid var(--line-2); }
+.simsearch-opt:focus-visible, .simsearch-opt:hover { background: var(--line-2); }
+.simsearch-n { margin: 0 0 8px; }
+
+/* 2.106: bad news that lowered a trade's score */
+.tag.badnews { background: #fdecea; color: #a1261b; border-color: #f2c0ba; }
+[data-theme="dark"] .tag.badnews, :root:not([data-theme="light"]) .tag.badnews { background: #3a1714; color: #f3a59c; border-color: #6a2a24; }
+
+/* 2.109: each average's color beside its box and its value */
+.ma-sw { display: inline-block; width: 16px; height: 4px; border-radius: 2px; vertical-align: middle; margin-inline-end: 4px; }
+.ma-lbl { white-space: nowrap; }

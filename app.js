@@ -877,16 +877,27 @@
   }
   function newsTags(r) {
     const out = [], n = (S.newsMap || {})[r.symbol];
-    if (n) out.push(h("span", { class: "tag goodnews", title: n.good[0].headline, text: n.earnings_recent ? "📈 דוח טוב" : "📰 חדשות טובות" }));
+    // 2.106: the trade's own news, which moved its score (good or bad, with the points)
+    if (r.news && r.news.kind !== "info") out.push(h("span", { class: "tag " + (r.news.kind === "bad" ? "badnews" : "goodnews"), "data-help": "news-score",
+      "data-say": r.news.label + ": " + (r.news.points > 0 ? "+" : "") + r.news.points + " בציון. הכותרות בכרטיס הפתוח, למטה.",
+      title: ((r.news.items || [])[0] || {}).headline || "", text: (r.news.kind === "bad" ? "📰 " : "📰 ") + r.news.label.replace(/^חדשות (רעות|טובות)( לאחרונה| נגד השורט| תומכות בשורט)?: /, r.news.kind === "bad" ? "רע: " : "טוב: ") + " (" + (r.news.points > 0 ? "+" : "") + r.news.points + ")" }));
+    else if (n) out.push(h("span", { class: "tag goodnews", title: n.good[0].headline, text: n.earnings_recent ? "📈 דוח טוב" : "📰 חדשות טובות" }));
     const d = daysUntil(r.next_earnings_date);
     if (d !== null && d >= 0 && d <= earningsWarnDays()) out.push(h("span", { class: "tag earnsoon", title: "הדוח הבא: " + fmtDate(r.next_earnings_date) + ". ביום הדוח המחיר יכול לקפוץ או לרדת בפער, והסטופ לא מגן מפני פער.", text: "📅 דוח " + (d === 0 ? "היום" : d === 1 ? "מחר" : "בעוד " + d + " ימים") }));
     return out;
   }
   const NEWS_CATS = { earnings: "דוח טוב", analysts: "אנליסטים", deals: "עסקה / הסכם" };
+  const BAD_CATS = { earnings: "דוח חלש", analysts: "הורדת המלצה", offering: "הנפקה / דילול", legal: "תביעה / חקירה / רגולציה", other: "ידיעה שלילית" };   // 2.106
   function headlineItem(it, good) {
+    const cat = good ? NEWS_CATS[it.cat] : BAD_CATS[it.cat];
+    // 2.107: who classified it, and whether the price answered it
+    const by = it.by === "av" ? " · ציון סנטימנט " + (it.sent > 0 ? "+" : "") + it.sent : "";
+    const mv = it.move ? "המחיר הגיב: " + (it.move.pct > 0 ? "+" : "") + it.move.pct + "% ב-" + fmtDate(it.move.date, true) + ", מחזור פי " + it.move.vol_x
+      : it.move === null ? "המחיר לא הגיב בחדות, לא נספרה בציון" : "";
     return h("li", { class: good ? "pass" : "fail" }, h("span", { class: "ic", text: good ? "✓" : "✕" }),
       h("div", {}, h("div", { class: "fname" }, it.url ? h("a", { href: it.url, target: "_blank", rel: "noopener", class: "ltr", text: it.headline }) : h("span", { class: "ltr", text: it.headline })),
-        h("div", { class: "ftext", text: (good && it.cat ? NEWS_CATS[it.cat] + " · " : "") + fmtStamp(it.at) + (it.source ? " · " + it.source : "") })), h("span", {}));
+        h("div", { class: "ftext", text: (cat ? cat + " · " : "") + fmtStamp(it.at) + (it.source ? " · " + it.source : "") + by }),
+        mv ? h("div", { class: "ftext " + (it.move ? "" : "muted"), text: mv }) : null), h("span", {}));
   }
   function newsBox(r) {
     const n = (S.newsMap || {})[r.symbol];
@@ -894,7 +905,12 @@
     const parts = [];
     if (r.next_earnings_date) parts.push(h("p", { class: d !== null && d >= 0 && d <= earningsWarnDays() ? "banner warn" : "muted small" },
       h("span", { text: "📅 הדוח הבא: " + fmtDate(r.next_earnings_date) + (d !== null && d >= 0 ? " (" + (d === 0 ? "היום" : d === 1 ? "מחר" : "בעוד " + d + " ימים") + ")" : "") + "." })));
-    if (n) {
+    if (r.news && (r.news.items || []).length) {         // 2.106: the headlines that moved the score
+      parts.push(helpOn(h("h3", { text: "📰 חדשות בתקופת העסקה: " + (r.news.points > 0 ? "+" : "") + r.news.points + " בציון" }), "news-score"),
+        h("p", { class: "muted small", text: r.news.label + ". " + (r.news.by === "av" ? "הסיווג של Alpha Vantage, שקורא את הכתבה." : "הסיווג לפי מילים בכותרת (באנגלית), ולכן כדאי לקרוא את הכותרת עצמה.") + " נספרת רק כותרת שהמחיר הגיב אליה." }),
+        h("ul", { class: "flist" }, r.news.items.map((it) => headlineItem(it, it.kind === "good"))));
+    }
+    if (n && !r.news) {
       parts.push(h("h3", { text: "חדשות טובות ב-" + ((S.news || {}).days || 7) + " הימים האחרונים" }), h("ul", { class: "flist" }, n.good.map((it) => headlineItem(it, true))));
       if ((n.bad || []).length) parts.push(h("h3", { text: "וגם חדשות פחות טובות" }), h("ul", { class: "flist" }, n.bad.map((it) => headlineItem(it, false))));
     }
@@ -3166,7 +3182,20 @@
       return;
     }
     const sm = book ? book.account : (data.summary || {});
-    const items = (data.items || []).filter((it) => (it.book_id || "") === (S.simBook || ""));
+    S.simData = data;
+    const bookItems = (data.items || []).filter((it) => (it.book_id || "") === (S.simBook || ""));
+    const q = (S.simQ || "").trim();
+    const items = bookItems.filter((it) => simMatch(it, q));
+    const search = bookItems.length ? simSearch(bookItems, (v) => {
+      if ((S.simQ || "") === v) return;
+      const focused = document.activeElement && document.activeElement.classList.contains("simsearch-in");
+      S.simQ = v;
+      renderSim(false, S.simData).then(() => {
+        const inp = document.querySelector("#tab-sim .simsearch-in");
+        if (inp && focused) { inp.focus(); const n = inp.value.length; try { inp.setSelectionRange(n, n); } catch (e) { /* a search box */ } }
+      });
+    }) : null;
+    const found = q ? h("p", { class: "muted small simsearch-n", text: items.length ? "נמצאו " + items.length + (items.length === 1 ? " עסקה" : " עסקאות") + " של \"" + q + "\"." : "אין בסימולטור הזה עסקה של \"" + q + "\"." }) : null;
     const refresh = h("button", { class: "btn", text: "עדכן מחירים עכשיו" });
     refresh.addEventListener("click", async () => { refresh.disabled = true; refresh.textContent = "מעדכן..."; await renderSim(true); });
     const kpi = (label, value, topic, say) => helpOn(h("div", { class: "kpi" }, h("span", { class: "muted small", text: label }), h("b", {}, value)), topic, say);
@@ -3190,6 +3219,11 @@
       (data.problems || []).length ? h("div", { class: "banner error" }, h("span", { text: "חלק מהמחירים לא נטענו: " + data.problems.join("; ") })) : null);
     const form = S.simManual && !book ? manualForm({ symbol: "" }, () => { S.simManual = false; renderSim(true); }) : null;
     const top = book ? bookHead(book, refresh) : head;
+    if (!items.length && q) {
+      root.replaceChildren(...[nav, strip, bookNew, top, search, found, form].filter(Boolean));
+      markFields(root);
+      return;
+    }
     if (!items.length) {
       root.replaceChildren(...[nav, strip, bookNew, top, form, h("div", { class: "card empty" }, h("p", { text: book
         ? "לסימולטור הזה עוד אין עסקאות. אחרי כל סריקה על מחירים אמיתיים הוא פותח לבד את האיתותים שמתאימים לו, כל עוד יש לו מקום ומספיק כסף."
@@ -3217,12 +3251,12 @@
     const group = (key, title, cls, arr, note) => {
       if (!arr.length) return null;
       const tot = sumR(arr);
-      const box = h("details", { class: "card sim-group " + cls, id: "simgrp-" + key, open: !!S.simFold[key] },
+      const box = h("details", { class: "card sim-group " + cls, id: "simgrp-" + key, open: !!S.simFold[key] || !!q },
         h("summary", { "data-help": "sim-groups", "data-say": title + ": " + arr.length + " עסקאות" + (tot !== null ? ", יחד " + rSigned(Math.round(tot * 100) / 100) + "." : ".") }, h("b", { text: title + " (" + arr.length + ")" }),
           tot !== null ? h("span", { class: "muted" }, "  ·  סך הכול ", num(rSigned(Math.round(tot * 100) / 100), tot > 0 ? "up" : tot < 0 ? "neg" : "")) : null),
         note ? h("p", { class: "muted small", text: note }) : null,
         h("div", { class: "sim-list" }, arr.map(simCard)));
-      box.addEventListener("toggle", () => { S.simFold[key] = box.open; });
+      box.addEventListener("toggle", () => { if (!q) S.simFold[key] = box.open; });
       return box;
     };
     const closedHead = h("h2", { class: "sim-closed-title", id: "simgrp-closed", text: "עסקאות שנסגרו (" + done.length + ")" });
@@ -3248,7 +3282,7 @@
     const T = selTools("sim", items.map((it) => it.id), { verb: "מחק את המסומנות",
       ask: (n) => many(n, "למחוק את העסקה המדומה המסומנת?", "למחוק N עסקאות מדומות?") + " אי אפשר לבטל את זה.",
       run: (ids) => api("/api/sim/delete", { ids }), done: (n) => many(n, "העסקה נמחקה.", "נמחקו N עסקאות."), after: () => renderSim() });
-    root.replaceChildren(...[nav, strip, bookNew, top, jump, form,
+    root.replaceChildren(...[nav, strip, bookNew, top, search, found, jump, form,
       helpOn(h("h2", { class: "sim-closed-title", id: "simgrp-live", text: "עסקאות פעילות (" + active.length + ")" }), "sim-groups", "עסקאות פעילות: " + active.length + " עסקאות שעוד רצות."),
       h("div", { class: "selhead" }, T.head), list,
       closedHead, closedNote,
@@ -3604,6 +3638,7 @@
         it.manual ? h("span", { class: "tag", text: "ידנית · " + ({ MKT: "Market", LMT: "Limit", STP: "Stop", STPLMT: "Stop Limit" }[it.manual.entry_type] || "") }) : null, " ",
         h("span", { class: "muted small", text: (it.name || "") + (it.tier ? " · " + (tiers[it.tier] || "") + " · ציון " + shownScore(it.score) : "") }), stockMeta(it, "block")),
       helpOn(h("span", { class: "sim-status " + it.status + (good ? " good" : ""), text: it.label }), "sim-status", "מצב העסקה של " + shownSymbol(r) + ": " + it.label + "."),
+      simExitWhen(it),
       h("div", { class: "sim-grid" },
         cell("איתות", num(fmtDate(it.signal_date)), "sim-cell", "איתות: " + fmtDate(it.signal_date) + " - היום שבו הסריקה מצאה את " + shownSymbol(r) + ". הפקודות מתחילות לפעול מיום המסחר שאחריו."),
         cell(sh ? "מכירה בחסר" : "כניסה", fills, "sim-cell", it.fill_price ? (sh ? "מכירה בחסר: נמכרה ב-" : "כניסה: נקנתה ב-") + P(it.fill_price) + " ב-" + fmtDate(it.fill_date) + "."
@@ -3616,9 +3651,101 @@
         cell(live ? "רווח/הפסד עכשיו" : "תוצאה", res, "sim-cell", it.result_pct === null ? (live ? "רווח/הפסד עכשיו: העסקה עוד לא נכנסה." : "תוצאה: אין, העסקה לא נכנסה.")
           : (live ? "רווח/הפסד עכשיו: " : "תוצאה: ") + fmtSigned(it.result_pct) + (it.result_r !== null ? " (" + rSigned(it.result_r) + ")" : "") + " - " + (it.result_pct >= 0 ? "רווח" : "הפסד") + " של " + fmtNum(Math.abs(it.result_pct), 1) + "% מהמחיר" + (it.result_r !== null ? ", כלומר פי " + fmtNum(Math.abs(it.result_r), 2) + " מהסכום שסיכנת" : "") + (live ? ". זה לפי המחיר האחרון, והעסקה עוד פתוחה." : ", אחרי עמלות.")),
         cell("ימים בעסקה", num(String(it.days || 0)), "sim-cell", "ימים בעסקה: " + (it.days || 0) + " ימי מסחר מאז הכניסה" + (it.max_days ? ". אחרי " + it.max_days + " ימים העסקה נסגרת בסגירה של היום, גם בלי יעד או סטופ." : "."))));
-    top.addEventListener("click", () => { body.hidden = !body.hidden; top.setAttribute("aria-expanded", String(!body.hidden));
-      if (body.hidden) S.simOpen.delete(it.id); else { S.simOpen.add(it.id); setTimeout(liveTick, 60); } });
-    return h("div", { class: "card sim-card" }, h("div", { class: "sim-row" }, selBox("sim", it.id, it.symbol), top), body);
+    // 2.105, user 2026-12-19 (a screenshot: each trade a big open card, long scrolling): one short line for each trade -
+    // the symbol, long or short, its state, the result and when - and a tap opens everything as before.
+    const open = S.simOpen.has(it.id);
+    const full = h("div", { class: "sim-full", hidden: !open }, top, body);
+    body.hidden = false;
+    top.addEventListener("click", () => { body.hidden = !body.hidden; top.setAttribute("aria-expanded", String(!body.hidden)); if (!body.hidden) setTimeout(liveTick, 60); });
+    const line = simLine(it);
+    line.setAttribute("aria-expanded", open ? "true" : "false");
+    line.addEventListener("click", () => {
+      full.hidden = !full.hidden;
+      line.setAttribute("aria-expanded", String(!full.hidden));
+      line.classList.toggle("on", !full.hidden);
+      if (full.hidden) S.simOpen.delete(it.id); else { S.simOpen.add(it.id); setTimeout(liveTick, 60); }
+    });
+    if (open) line.classList.add("on");
+    return h("div", { class: "card sim-card" }, h("div", { class: "sim-row" }, selBox("sim", it.id, it.symbol), line), full);
+  }
+  const SIM_SHORT = { waiting: "ממתינה", open: "פתוחה", target: "טייק פרופיט", stop: "סטופ לוס", expired: "תום הזמן",
+    unfilled: "לא בוצעה", closed: "נסגרה ידנית", ma: "ממוצע 5 ימים" };
+  function simLine(it) {
+    const sh = it.side === "short";
+    const live = it.status === "waiting" || it.status === "open";
+    const bits = [];
+    if (it.result_pct !== null && it.result_pct !== undefined && it.status !== "waiting") bits.push(num(fmtSigned(it.result_pct), it.result_pct < 0 ? "neg" : it.result_pct > 0 ? "up" : ""));
+    if (it.status === "open") bits.push(h("span", { class: "muted", text: (it.days || 0) + " ימים" }));
+    else if (it.status === "waiting") bits.push(h("span", { class: "muted num", text: "כניסה " + fmtPrice(it.limit_price, it.market) }));
+    else if (it.exit_date) {
+      let when = fmtDate(it.exit_date, true);
+      if (it.exit_time) { const d = new Date(it.exit_time); if (!isNaN(d)) when = String(d.getDate()).padStart(2, "0") + "/" + String(d.getMonth() + 1).padStart(2, "0") + " " + String(d.getHours()).padStart(2, "0") + ":" + String(d.getMinutes()).padStart(2, "0"); }
+      bits.push(h("span", { class: "muted num", text: when }));
+    }
+    if (it.score && !it.manual) bits.push(h("span", { class: "muted", text: "ציון " + shownScore(it.score) }));
+    const good = it.result_pct > 0;
+    return h("button", { type: "button", class: "sim-line", "data-help": "sim-line",
+      "data-say": it.symbol + (sh ? ", שורט" : ", לונג") + ": " + (it.label || "") + ". לחיצה פותחת את כל הפרטים של העסקה." },
+      h("b", { class: "num sim-sym", dir: "ltr", text: shownSymbol({ symbol: it.symbol, market: it.market }) }),
+      h("span", { class: "sim-dir " + (sh ? "short" : "long"), text: sh ? "↓" : "↑", title: sh ? "שורט" : "לונג" }),
+      h("span", { class: "sim-st " + it.status + (live ? "" : good ? " good" : " bad"), text: SIM_SHORT[it.status] || it.label }),
+      h("span", { class: "sim-bits" }, ...bits.flatMap((x, k) => (k ? [h("span", { class: "muted", text: " · " }), x] : [x]))),
+      h("span", { class: "sim-chev", "aria-hidden": "true", text: "⌄" }));
+  }
+  // 2.105, user 2026-12-19: "a search of the stocks in the list, with autocomplete". The list below shows only the
+  // trades of the matching stocks; the suggestions under the box are the stocks of this simulator, as you type.
+  function simMatch(it, q) {
+    if (!q) return true;
+    const u = q.toUpperCase();
+    return String(it.symbol || "").toUpperCase().includes(u) || String(it.name || "").toUpperCase().includes(u);
+  }
+  function simSearch(items, onPick) {
+    const box = h("div", { class: "simsearch", "data-help": "sim-search" });
+    const input = h("input", { type: "search", class: "simsearch-in", placeholder: "🔍 חיפוש מניה בסימולטור", value: S.simQ || "", autocomplete: "off",
+      "aria-label": "חיפוש מניה ברשימת העסקאות", dir: "auto" });
+    const sug = h("div", { class: "simsearch-sug", role: "listbox" });
+    const stocks = [];
+    const seen = new Set();
+    for (const it of items) { if (!seen.has(it.symbol)) { seen.add(it.symbol); stocks.push({ symbol: it.symbol, name: it.name || "", n: items.filter((x) => x.symbol === it.symbol).length }); } }
+    const draw = () => {
+      const q = input.value.trim();
+      const exact = stocks.some((x) => x.symbol.toUpperCase() === q.toUpperCase());
+      const list = q && !exact ? stocks.filter((x) => simMatch(x, q))
+        .sort((a, b) => (b.symbol.toUpperCase().startsWith(q.toUpperCase()) - a.symbol.toUpperCase().startsWith(q.toUpperCase())) || a.symbol.localeCompare(b.symbol)).slice(0, 8) : [];
+      sug.replaceChildren(...list.map((x) => h("button", { type: "button", role: "option", class: "simsearch-opt",
+        onclick: () => { input.value = x.symbol; sug.replaceChildren(); onPick(x.symbol); } },
+        h("b", { class: "num", dir: "ltr", text: x.symbol }), x.name ? h("span", { class: "muted small", text: " " + x.name }) : null,
+        h("span", { class: "muted small num", text: " · " + x.n + (x.n === 1 ? " עסקה" : " עסקאות") }))));
+    };
+    input.addEventListener("input", () => { draw(); clearTimeout(S.simQT); S.simQT = setTimeout(() => onPick(input.value.trim()), 350); });
+    input.addEventListener("keydown", (ev) => { if (ev.key === "Enter") { const first = sug.querySelector(".simsearch-opt"); if (first) first.click(); else onPick(input.value.trim()); } });
+    const clear = S.simQ ? h("button", { type: "button", class: "btn small", text: "✕ נקה", onclick: () => onPick("") }) : null;
+    box.append(h("div", { class: "simsearch-row" }, input, clear), sug);
+    draw();                                       // drawn again while typing: the suggestions stay
+    box._input = input;
+    return box;
+  }
+
+  // 2.104, user 2026-12-19 (a voice call): "stocks that fall or succeed in the simulator - the exact date of the fall,
+  // date and hour". The hour comes from that day's minute candles (looked up once, about 55 days back at most).
+  function simExitWhen(it) {
+    if (!it.exit_date || ["waiting", "open", "unfilled"].includes(it.status)) return null;
+    const what = { stop: "הגיעה לסטופ לוס", target: "הגיעה לטייק פרופיט", ma: "נמכרה בפתיחה", expired: "נסגרה בסגירת המסחר", closed: "נסגרה ידנית" }[it.status] || "נסגרה";
+    const timed = ["stop", "target", "ma"].includes(it.status);
+    let when = weekday(it.exit_date) + ", " + fmtDate(it.exit_date), note = "";
+    if (timed && it.exit_time) {
+      const d = new Date(it.exit_time);
+      if (!isNaN(d)) {
+        const day = d.getFullYear() + "-" + String(d.getMonth() + 1).padStart(2, "0") + "-" + String(d.getDate()).padStart(2, "0");
+        when = weekday(day) + ", " + fmtDate(day) + " בשעה " + String(d.getHours()).padStart(2, "0") + ":" + String(d.getMinutes()).padStart(2, "0");
+      }
+    } else if (timed && it.exit_time === "") {
+      const old = (Date.now() - Date.parse(String(it.exit_date).slice(0, 10) + "T12:00:00Z")) / 86400000 > 55;
+      note = old ? " (השעה המדויקת לא ידועה: נרות הדקה נשמרים רק כ-55 יום)" : " (השעה המדויקת לא נמצאה בנרות הדקה)";
+    }
+    else if (timed) note = " (השעה תתווסף בעדכון הבא של הסימולטור)";
+    return helpOn(h("div", { class: "sim-when small" + (it.result_pct > 0 ? " up" : it.result_pct < 0 ? " neg" : ""), text: "📅 " + what + ": " + when + note }), "sim-when",
+      "מתי העסקה של " + it.symbol + " נסגרה: " + when + note + ". השעה לפי שעון הטלפון, מתוך נרות הדקה של אותו יום: הדקה הראשונה שבה המחיר נגע ברמה.");
   }
 
   async function renderPortfolio(month) {
@@ -4691,8 +4818,11 @@
         h("div", { class: "pc-top" }, selBox("res", r.symbol, r.symbol),
           // 2.83, the user's phone: a long engine name squeezed the symbol under the tick box. The name now has the
           // whole row, and the engine's tag sits under it.
-          h("div", { class: "pc-name" }, h("b", { class: "ltr pc-sym", text: shownSymbol(r) }), r.name ? h("span", { class: "muted", text: r.name }) : null,
-            h("span", { class: "chip pc-chip" + chipClass, text: state, "data-help": "res-chip", "data-say": chipSay(r, g, state) }), hotChip(r), stockMeta(r)),
+          // 2.105, user 2026-12-19: "in the results, shorten what can be, and keep what decides the trade open". A
+          // closed card keeps the symbol, its state, hot, the score, the warning, the plan and the tags; the company's
+          // name, its sector and its indexes come with the open card.
+          h("div", { class: "pc-name" }, h("b", { class: "ltr pc-sym", text: shownSymbol(r) }), open && r.name ? h("span", { class: "muted", text: r.name }) : null,
+            h("span", { class: "chip pc-chip" + chipClass, text: state, "data-help": "res-chip", "data-say": chipSay(r, g, state) }), hotChip(r), open ? stockMeta(r) : null),
           scoreDot(r)),
         open || g === "base" ? null : warnEl(r),
         h("div", { class: "pc-line" }, ...line, r.chart ? h("span", { class: "pc-spark" }, sparkline(r.chart)) : null),
@@ -4718,6 +4848,10 @@
     week: [["26", "חצי שנה"], ["52", "שנה"], ["156", "3 שנים"], ["260", "5 שנים"], ["0", "הכל"]],
     month: [["24", "שנתיים"], ["60", "5 שנים"], ["120", "10 שנים"], ["0", "הכל"]], year: [["0", "הכל"]] };
   const EX_DEFAULT = { hour: 140, day: 130, week: 104, month: 60, year: 0 };
+  // 2.109, user 2026-12-19: "next to each average, the color of its line" - one color each, shared by the line, its
+  // box and its value under the chart
+  const EX_MA_COLOR = { 5: "#2a9d8f", 20: "#5b8def", 50: "#e0a43a", 200: "#b35cd6" };
+  const maSwatch = (n) => h("span", { class: "ma-sw", "aria-hidden": "true", style: "background:" + EX_MA_COLOR[n] });
   const EX_DATA = {};                       // symbol + frame -> the server's answer, for this window's life
   function exGroup(rows, frame) {
     if (frame === "day" || frame === "hour") return rows.map((x) => ({ t: x[0], t2: x[0], o: x[1], h: x[2], l: x[3], c: x[4], v: x[5], n: 1 }));
@@ -4807,7 +4941,7 @@
     const buildRanges = () => rangeBox.replaceChildren(seg(EX_RANGES[st.frame], "", (v) => setRange(+v)));
     const maBox = h("span", { class: "ex-ma" }, ...[5, 20, 50, 200].map((n) => {
       const i = h("input", { type: "checkbox", checked: st.ma[n] }); i.addEventListener("change", () => { st.ma[n] = i.checked; draw(); });
-      return h("label", { class: "small" }, i, " ממוצע " + n);
+      return h("label", { class: "small ma-lbl" }, i, " ", maSwatch(n), "ממוצע " + n);
     }), (r.pb || {}).fib && (r.group !== "base" || st.fibPts) ? (() => {
       const i = h("input", { type: "checkbox", checked: fibLines() }); i.addEventListener("change", () => { setFibLines(i.checked); draw(); });
       const tl = r.group === "base" ? (big ? "גרור את אחת משתי הנקודות כדי למתוח את הפיבונאצ'י אחרת" : "במסך מלא אפשר לגרור את שתי הנקודות") : "";
@@ -5164,7 +5298,7 @@
       const clip = "url(#" + clipId + ")";
       const g = s("g", { "clip-path": clip }); svg.append(g);
       drawOHLC(g, st.mode, { open: B.map((b) => b.o), high: B.map((b) => b.h), low: B.map((b) => b.l), close: B.map((b) => b.c) }, x, y, Math.max(1, Math.min(14, slot * 0.66)));
-      const maColor = { 5: "#2a9d8f", 20: "#5b8def", 50: "#e0a43a", 200: "#b35cd6" };
+      const maColor = EX_MA_COLOR;
       for (const nn of [5, 20, 50, 200]) {
         if (!st.ma[nn]) continue;
         let d = "", pen = false;
@@ -5299,7 +5433,7 @@
         cell("פתיחה", f(b.o)), cell("גבוה", f(b.h)), cell("נמוך", f(b.l)), cell("סגירה", f(b.c)),
         chg === null ? null : cell("שינוי", fmtSigned(chg), chg < 0 ? "neg" : "up"),
         cell("טווח", fmtNum((b.h / b.l - 1) * 100, 1) + "%"), cell("נפח", fmtBig(b.v)),
-        ...[5, 20, 50, 200].filter((nn) => st.ma[nn]).map((nn) => { const v = ma(nn, st.i0 + k); return v === null ? null : cell("ממוצע " + nn, f(v)); }),
+        ...[5, 20, 50, 200].filter((nn) => st.ma[nn]).map((nn) => { const v = ma(nn, st.i0 + k); return v === null ? null : h("span", { class: "ex-cell" }, maSwatch(nn), h("span", { class: "muted", text: "ממוצע " + nn + " " }), h("b", { class: "num", text: f(v) })); }),
         b.n > 1 ? cell("ימי מסחר", String(b.n)) : null].filter(Boolean));
     }
     // pointer -> chart: the bar under it, and the price; while drawing, the price snaps to the bar's open, high,
@@ -5952,6 +6086,16 @@
           return (opened ? many(opened, "עסקה אחת נפתחה בסימולטור.", "נפתחו N עסקאות בסימולטור.") : "לא נפתחה אף עסקה.") +
             (skipped.length ? " לא נפתחו: " + skipped.map((x) => x.symbol + " (" + x.why + ")").join(", ") + "." : "") +
             (opened ? " אפשר לעקוב בלשונית סימולטור." : "");
+        } },
+      // 2.108, user 2026-12-19: "from the results list, not only to the simulator - to the watch list too"
+      { verb: "העבר לרשימת המעקב", danger: "plain",
+        run: (syms) => api("/api/watch/add", { symbols: syms.join(" ") }),
+        done: (n, res) => {
+          const added = (res.added || []).length, had = n - added - (res.rejected || []).length;
+          S.watch = res.items || S.watch;
+          return (added ? many(added, "מניה אחת נוספה לרשימת המעקב.", "נוספו N מניות לרשימת המעקב.") : "לא נוספה מניה חדשה.") +
+            (had > 0 ? " " + many(had, "מניה אחת כבר הייתה ברשימה.", "N כבר היו ברשימה.") : "") +
+            ((res.rejected || []).length ? " לא נוספו: " + res.rejected.join(", ") + " (הרשימה מלאה או סימול לא תקין)." : "");
         } },
       { verb: "הסר מהרשימה", danger: "plain",
         run: (syms) => api("/api/results/hide", { run_id: run.id, symbols: syms, hide: true }),
@@ -6843,6 +6987,14 @@
       h("span", { class: "muted small", text: "נכנס לתוקף בסריקה הבאה." })));
     return out;
   }
+  function avStatusLine() {
+    const el = h("p", { class: "muted small", text: "" });
+    api("/api/news/av").then((r) => {
+      if (!r || !r.key) { el.textContent = "אין מפתח: הסיווג לפי מילים בכותרת."; return; }
+      el.textContent = "המפתח שמור. היום נוצלו " + (r.used || 0) + " מתוך " + r.per_day + " בקשות." + (r.stopped ? " " + r.stopped : "");
+    }).catch(() => {});
+    return el;
+  }
   function soundCard(d) {
     d.sound = Object.assign({ hot: true, min_overall: 80, very_hot: true }, d.sound || {});
     const out = [];
@@ -6875,6 +7027,16 @@
     out.push(h("div", { class: "card nofold" }, h("p", { class: "small" }, "מנועי הסריקה וההגדרות שלהם נמצאים עכשיו בלשונית ",
       h("button", { type: "button", class: "btn sm", text: "מסננים", onclick: () => showTab("filters") }), ", יחד עם המסננים של כל מנוע.")));
     out.push(soundCard(d));
+    // 2.106, user 2026-12-19: the trades' news in their score
+    d.news = Object.assign({ score: true }, d.news || {});
+    out.push(h("div", { class: "card", "data-help": "news-score" }, h("h2", { text: "📰 חדשות בציון של העסקה" }),
+      h("p", { class: "hint", text: "בכל סריקה נקראות הכותרות האחרונות של כל מניה שיש לה עסקה (מ-Yahoo, וגם מ-Alpaca אם הוגדרו מפתחות), וכל כותרת מסווגת לטובה או לרעה לפי מילים בכותרת. בלונג: דוח חלש או הורדת תחזית מורידים 15 נקודות, חדשות רעות אחרות 10, וחדשות טובות בלבד מוסיפות 5. בשורט ההפך." }),
+      h("label", { class: "chk" }, h("input", { type: "checkbox", checked: d.news.score !== false, onchange: (ev) => { d.news.score = ev.target.checked; } }), " לשקלל חדשות טובות ורעות בציון"),
+      // 2.107: a classifier that reads financial text, free with a key: Alpha Vantage's news and sentiment
+      h("p", { class: "hint", text: "סיווג מדויק יותר, בחינם: Alpha Vantage נותן לכל כתבה ציון חיובי או שלילי לכל מניה שהיא עוסקת בה, ולא רק לפי מילים. צריך מפתח חינמי מ-alphavantage.co (מספיק שם ומייל), עם 25 בקשות ביום. העסקאות עם הציון הגבוה ביותר נבדקות שם קודם, והשאר לפי מילים בכותרת." }),
+      secretField("alphavantage_key", "מפתח Alpha Vantage", "מקבלים אותו בעמוד Get Free API Key באתר alphavantage.co. הדבק ושמור."),
+      avStatusLine(),
+      h("p", { class: "hint", text: "ובכל מקרה: כותרת נספרת בציון רק אם המחיר הגיב אליה. ביום התגובה המניה זזה בכיוון של הידיעה לפחות 2.5%, וגם פי 1.5 מהתנועה הרגילה שלה, במחזור של פי 1.5 לפחות מהרגיל." })));
     d.assistant = Object.assign({ model: "claude-sonnet-5-5" }, d.assistant || {});
     const models = [["claude-sonnet-5-5", "Claude Sonnet 5.5 (מאוזן, מומלץ)"], ["claude-haiku-5-5", "Claude Haiku 5.5 (זול ומהיר)"], ["claude-opus-5-5", "Claude Opus 5.5 (הכי מעמיק, יקר יותר)"]];
     out.push(h("div", { class: "card" }, h("h2", { text: "העוזר האישי" }),
