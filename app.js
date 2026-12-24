@@ -7,7 +7,7 @@
     fdraft: null, sdraft: null, lastSeq: null, scanning: false, autoTried: false, gone: false,
     msgs: {}, live: null, liveFor: null, liveNext: 0,
     // 2.52: prices of opened stocks (liveTick), and the simulator / portfolio kept fresh while shown
-    quotes: {}, qMarkets: {}, qBusy: false, simAt: 0, simNext: 0, simBusy: false, simOpen: new Set(),
+    quotes: {}, qMarkets: {}, qBusy: false, simAt: 0, simNext: 0, simBusy: false, simOpen: new Set(), missOpen: new Set(), mineOpen: new Set(), listQ: {},
     portNext: 0, portBusy: false, portMonth: null,
   };
 
@@ -57,6 +57,8 @@
     }
   }
   const num = (text, cls) => h("span", { class: "num" + (cls ? " " + cls : ""), text });
+  // 2.110 (the audit): an address from outside (a news source) becomes a link only when it is an ordinary web address
+  const webUrl = (u) => (/^https?:\/\/\S+$/i.test(String(u || "").trim()) ? String(u).trim() : "");
   const clone = (x) => JSON.parse(JSON.stringify(x));
 
   async function api(path, body) {
@@ -82,12 +84,15 @@
     el.className = "toast" + (isError ? " err" : "");
     el.hidden = false;
     clearTimeout(toastTimer);
-    toastTimer = setTimeout(() => { el.hidden = true; }, isError ? 9000 : 4500);
+    el.onclick = () => { clearTimeout(toastTimer); el.hidden = true; };      // 2.123: it stands over the big chart too: a touch puts it away
+    toastTimer = setTimeout(() => { el.hidden = true; }, isError || String(text).length > 110 ? 9000 : 4500);      // a long one takes longer to read
   }
 
+  const NUM_FMT = {};                                            // 2.124: kept; making one is most of the work, and a moving chart writes hundreds
   function fmtNum(v, d) {
     if (v === null || v === undefined || Number.isNaN(Number(v))) return "–";
-    return Number(v).toLocaleString("en-US", { minimumFractionDigits: d || 0, maximumFractionDigits: d || 0 });
+    const k = d || 0, F = NUM_FMT[k] = NUM_FMT[k] || new Intl.NumberFormat("en-US", { minimumFractionDigits: k, maximumFractionDigits: k });
+    return F.format(Number(v));
   }
   function fmtPrice(v, market) {
     if (v === null || v === undefined) return "–";
@@ -133,7 +138,7 @@
   function shownSymbol(r) { return r.market === "TA" ? r.symbol.replace(/\.TA$/, "") : r.symbol; }
   function tvLink(r) {
     const s = r.market === "TA" ? "TASE:" + r.symbol.replace(/\.TA$/, "").replace("-", ".") : r.symbol;
-    return "https://www.tradingview.com/chart/?symbol=" + encodeURIComponent(s);
+    return "https://www.tradingview.com/chart/?symbol=" + encodeURIComponent(s) + (opensWeek(r) ? "&interval=W" : "");      // 2.128: there too, on the weeks
   }
   // 2.26: TipRanks (the analysts' forecast) and Finviz for US stocks; for Tel Aviv, TipRanks (il:) and Bizportal.
   // Bizportal's pages go by the exchange's security number, which the program does not have, so its button is a
@@ -219,8 +224,22 @@
   // possible - of course only while the app is open". liveLine() is that price; liveTick() keeps every one on
   // the screen fresh: every 10 seconds while its market trades, every 5 minutes while it does not (to notice the
   // opening), and never while the app is hidden. The user's switch "לעדכן מחירים חיים" covers it too.
-  const LIVE_OPEN_MS = 10000, LIVE_CLOSED_MS = 300000;
+  const LIVE_OPEN_MS = 10000, LIVE_CLOSED_MS = 300000, LIVE_FAST_MS = 5000;
   const marketOf = (symbol) => (/\.TA$/i.test(symbol || "") ? "TA" : "US");
+  const LIVE_CHARTS = new Set();            // 2.121: the open charts, told when a newer price arrived
+  // the date and time now where the market is, "2026-12-22T14:05" (built from its parts: how a locale writes a date can change)
+  const EX_CLOCK = {};
+  function exNow(market, now) {
+    const tz = market === "TA" ? "Asia/Jerusalem" : "America/New_York", p = {};
+    const fmt = EX_CLOCK[tz] = EX_CLOCK[tz] || new Intl.DateTimeFormat("en-US", { timeZone: tz, hourCycle: "h23", year: "numeric", month: "2-digit", day: "2-digit", hour: "2-digit", minute: "2-digit" });
+    for (const x of fmt.formatToParts(now || new Date())) p[x.type] = x.value;
+    return p.year + "-" + p.month + "-" + p.day + "T" + p.hour + ":" + p.minute;
+  }
+  const exToday = (market, now) => exNow(market, now).slice(0, 10);
+  // 2.121: the market trades now, and this price is of today. A stock with no trade yet today still carries yesterday's
+  // price and change: they were called "now" and "today"
+  const isToday = (q, market) => !q || !q.date || String(q.date).slice(0, 10) === exToday(market);
+  const openNow = (q, market) => !!(S.qMarkets[market] || {}).open && isToday(q, market);
   function liveAllowed() { return !S.gone && !document.hidden && ((S.state && S.state.settings.ui) || {}).live_prices !== false; }
   function liveSeed(symbol) {
     if (S.quotes[symbol] && S.quotes[symbol].price !== undefined) return S.quotes[symbol];
@@ -243,24 +262,47 @@
     const sym = el.dataset.live, market = el.dataset.market || marketOf(sym);
     const q = liveSeed(sym), fb = el._fallback;
     const mk = S.qMarkets[market] || {};
+    if (el.classList.contains("simlive")) {            // 2.112: the simulator's compact arrow and price
+      if (!q || q.price === undefined || q.price === null) { el.replaceChildren(h("span", { class: "sl-arrow flat", text: "…" })); return; }
+      const ch = q.prev_close ? (q.price / q.prev_close - 1) * 100 : null;
+      const day = isToday(q, market) ? "היום" : "ב-" + fmtDate(q.date, true);
+      const fav = ch === null || Math.abs(ch) < 0.005 ? 0 : ((ch > 0) !== (el.dataset.side === "short") ? 1 : -1);
+      const was = el._price;
+      el.replaceChildren(
+        h("span", { class: "sl-arrow " + (fav > 0 ? "good" : fav < 0 ? "bad" : "flat"), "aria-hidden": "true", text: fav > 0 ? "▲" : fav < 0 ? "▼" : "•" }),
+        h("span", { class: "num sl-price", dir: "ltr", text: fmtPrice(q.price, market) }),
+        ch !== null ? h("span", { class: "sl-ch " + (fav > 0 ? "up" : fav < 0 ? "neg" : "muted") }, h("span", { class: "num", dir: "ltr", text: fmtSigned(ch) }), h("span", { class: "sl-today", text: " " + day })) : null);
+      el.setAttribute("aria-label", "מחיר " + fmtPrice(q.price, market) + (ch === null ? "" : ", " + day + " " + fmtSigned(ch) + (fav > 0 ? ", לטובת העסקה" : fav < 0 ? ", נגד העסקה" : "")));
+      el.title = (openNow(q, market) ? "מחיר עכשיו" : "מחיר אחרון") + (fav > 0 ? " · " + day + " המחיר זז לטובת העסקה" : fav < 0 ? " · " + day + " המחיר זז נגד העסקה" : "")
+        + (mk.open && market === "TA" ? " · במניות ת״א המחיר מגיע באיחור של כ-20 דקות" : "");
+      el._price = q.price;
+      if (was !== undefined && was !== q.price) {
+        el.classList.remove("flash-up", "flash-down");
+        void el.offsetWidth;
+        el.classList.add(q.price > was ? "flash-up" : "flash-down");
+      }
+      return;
+    }
     if (!q || q.price === undefined || q.price === null) {
-      el.replaceChildren(fb && fb.price ? [h("span", { class: "muted", text: "סגירה אחרונה" + (fb.date ? " (" + fmtDate(fb.date, true) + ")" : "") + " " }), num(fmtPrice(fb.price, market))]
-        : [h("span", { class: "muted", text: !liveAllowed() && ((S.state && S.state.settings.ui) || {}).live_prices === false ? "" : "טוען מחיר עדכני..." })]);
+      el.replaceChildren(...(fb && fb.price ? [h("span", { class: "muted", text: "סגירה אחרונה" + (fb.date ? " (" + fmtDate(fb.date, true) + ")" : "") + " " }), num(fmtPrice(fb.price, market))]
+        : [h("span", { class: "muted", text: !liveAllowed() && ((S.state && S.state.settings.ui) || {}).live_prices === false ? "" : "טוען מחיר עדכני..." })]));       // 2.124: the list spread out; it was written as "[object HTMLSpanElement]" until the price came
       return;
     }
     const before = el._price;
     const change = q.prev_close ? (q.price / q.prev_close - 1) * 100 : null;
-    const open = !!mk.open;
+    const open = openNow(q, market);
     const label = open ? "מחיר עכשיו" : "מחיר אחרון" + (q.date ? " (" + fmtDate(q.date, true) + ")" : "");
     const when = q.time ? clockOf(q.time) : "";
     el.replaceChildren(
       h("span", { class: "muted", text: label + " " }),
       h("b", { class: "lv-price num", dir: "ltr", text: fmtPrice(q.price, market) }),
-      change !== null ? h("span", { class: "num " + ((change < 0) !== (el.dataset.side === "short") ? "neg" : "up"),
-        text: " " + fmtSigned(change) + (open ? " היום" : " ביום המסחר האחרון") + (el.dataset.side === "short" && change ? (change > 0 ? " (נגד השורט)" : " (לטובת השורט)") : "") }) : "",
+      change !== null ? h("span", { class: (change < 0) !== (el.dataset.side === "short") ? "neg" : "up" }, " ", num(fmtSigned(change)),       // the words wrap, the number does not
+        (open ? " היום" : " ביום המסחר האחרון") + (el.dataset.side === "short" && change ? (change > 0 ? " (נגד השורט)" : " (לטובת השורט)") : "")) : "",
       h("span", { class: "muted small" }, open && when ? " · נכון ל-" + when : "",
+        open && market === "US" && mk.delay ? " · המחיר מ-" + (mk.source || "") + " באיחור של כ-" + mk.delay + " דקות" : "",
         open && market === "TA" ? " · במניות ת״א המחיר מ-Yahoo מגיע באיחור של כ-20 דקות" : "",
-        !open && mk.label ? " · המסחר ב" + mk.label + " סגור כרגע: המחיר יתחיל להתעדכן כשהמסחר ייפתח" : ""));
+        !mk.open && mk.label ? " · המסחר ב" + mk.label + " סגור כרגע: המחיר יתחיל להתעדכן כשהמסחר ייפתח" : "",
+        mk.open && !open ? " · היום עוד לא היה בה מסחר" : ""));
     el._price = q.price;
     if (before !== undefined && before !== q.price) {
       el.classList.remove("flash-up", "flash-down");
@@ -281,12 +323,24 @@
   // warns me the trade is not going the right way - check all the short". A short still bouncing up (only an early
   // proposal, plan_early) gets the line again (2.96 took it off), in its own words: its stop is the bounce's top so
   // far, so a rise past it says the early proposal is off and the person waits for the red candle.
+  // 2.126: the chart a row was found on (a row of a scan from before has no mark: daily), and a sale that waits over the close
+  const isWeek = (r) => (r || {}).frame === "week";
+  const runWeek = () => (((S.run || {}).summary || {}).frame) === "week";                    // the scan on the screen
+  const scanWeek = () => (((S.state || {}).scan_frame) || "week") === "week";                // the next scan
+  // 2.128, user 2026-12-24: "the chart that opens by default, when I open a stock's chart in the results, is the daily one ... to
+  // catch stocks by a daily chart is not what I wanted, only by the weekly one". While the scan reads the weekly chart every chart
+  // opens on weeks, also of a stock that comes from an alert, a trade or an older list. Only what is itself read on days opens
+  // on them: the sale of a jump, a formula of the discovery engine, the crosses of the averages
+  const weeklyScan = () => pbMode() && scanWeek();
+  const opensWeek = (r) => isWeek(r) || (weeklyScan() && !((r || {}).crossView || (r || {}).formula || (r || {}).engine === "spike"));
+  const unitsOf = (week, one) => (week ? (one ? "שבוע" : "שבועות") : (one ? "יום" : "ימים"));
+  const sellsHigher = (p) => !!p && p.over_pct !== undefined && p.over_pct !== null;
   function tradeOf(r) {
     if (!r || r.group === "base" || !(r.plan || r.plan_early)) return null;     // a stock still correcting is watched, not traded
     const p = r.plan || r.plan_early || {};
     const side = r.group === "short" || p.side === "short" || (r.formula || {}).side === "short" || r.side === "short" ? "short" : "long";
     return { symbol: r.symbol, market: r.market || marketOf(r.symbol), side: side, stop: p.stop || r.stop || null, signal_date: r.signal_date,
-      early: !r.plan };
+      early: !r.plan, week: isWeek(r), ref: Number(p.entry || r.last_close || r.close || 0) || null, sell: sellsHigher(p) ? p.limit : null };
   }
   function freshQuote(sym) {
     const a = S.quotes[sym] && S.quotes[sym].price !== undefined && S.quotes[sym].price !== null ? S.quotes[sym] : null;
@@ -304,18 +358,39 @@
     const candle = q.open ? bad(px - q.open) : false, day = q.prev_close ? bad(px - q.prev_close) : false;
     const stop = t.stop ? (sh ? px >= t.stop : px <= t.stop) : false;
     const pct = q.prev_close ? (px / q.prev_close - 1) * 100 : null;
-    const level = stop ? "stop" : candle && day ? "against" : candle || day ? "soft" : "ok";
+    if (t.sell) return sellNow(t, q, px, pct, !!marketOpen);
+    // 2.126: a trade of the weekly chart runs for weeks: one day against it is amber, and red only when the price is also past
+    // the price it was found at
+    const past = !t.week || !t.ref || bad(px - t.ref);
+    const level = stop ? "stop" : candle && day && past ? "against" : candle || day ? "soft" : "ok";
     return { level: level, pct: pct, candle: candle, day: day, open: !!marketOpen, sh: sh };
+  }
+  // 2.126: a short that is sold only higher (engines "spike"): how far the price is from the sale, in the one session it is good for
+  function sellNow(t, q, px, pct, open) {
+    const n = sessionsAfter(t.signal_date, q.date, t.market);
+    const hit = Math.max(px, Number(q.high) || 0) >= t.sell;
+    const over = t.stop && px >= t.stop;
+    const level = n > 1 || (n === 1 && !open) ? "done" : over ? "stop" : hit ? "ok" : "wait";
+    return { level: level, pct: pct, open: open, sh: true, sell: true, hit: hit, away: (t.sell / px - 1) * 100 };
   }
   function warnText(t, w, q) {
     const P = (v) => fmtPrice(v, t.market);
     const red = w.sh ? "ירוק" : "אדום";
     const when = w.open ? "המסחר פעיל" : "המסחר האחרון (" + fmtDate(q.date, true) + ")";
     const pct = w.pct === null ? "" : " " + fmtSigned(w.pct) + (w.open ? " היום" : "");
+    if (w.sell) {
+      if (w.level === "done") return w.hit && w.open === false && sessionsAfter(t.signal_date, q.date, t.market) === 1
+        ? "המחיר הגיע במסחר האחרון למחיר המכירה (" + P(t.sell) + "). הפקודה הייתה ליום הזה בלבד."
+        : "הפקודה הייתה ליום המסחר הבא בלבד, והוא עבר. אין מה לשים עכשיו.";
+      if (w.level === "stop") return "⛔ " + when + ": המחיר " + P(q.price) + " כבר מעל הסטופ (" + P(t.stop) + "). מי שלא מכר עדיין, לא מוכר עכשיו.";
+      if (w.level === "ok") return "✓ " + when + ": המחיר הגיע היום למחיר המכירה (" + P(t.sell) + ").";
+      return when + ": עוד " + fmtNum(w.away, 1) + "% עד מחיר המכירה (" + P(t.sell) + "). אם המחיר לא יגיע לשם היום, אין עסקה.";
+    }
     if (t.early && w.level === "stop") return "⛔ " + when + ": העלייה נמשכת. המחיר " + P(q.price) + (w.open ? " כבר מעל" : " נסגר מעל") + " הסטופ של הצעת השורט המוקדמת (" + P(t.stop) + ")," + pct + ". ההצעה כבר לא בתוקף: מחכים לנר ירידה לפני כניסה לשורט.";
     if (t.early && w.level === "against") return "⚠ " + when + ": המחיר עולה נגד הצעת השורט" + pct + ". העלייה עוד לא נגמרה, והסטופ של ההצעה ב-" + P(t.stop) + ".";
     if (w.level === "stop") return "⛔ " + when + ": המחיר " + P(q.price) + (w.open ? " עבר את ה" : " נסגר מעבר ל") + "סטופ (" + P(t.stop) + "). לפי התוכנית העסקה כבר לא בתוקף.";
     if (w.level === "against") return "⚠ " + (w.open ? "המסחר פעיל והמחיר הולך נגד העסקה" : "יום המסחר שאחרי האיתות נסגר נגד העסקה") + ": נר " + red + "," + pct + " מהסגירה הקודמת.";
+    if (t.week && w.level === "soft" && w.candle && w.day) return "⚠ " + when + ": היום המחיר הולך נגד העסקה," + pct + ", אבל הוא עוד " + (w.sh ? "מתחת ל" : "מעל ה") + "מחיר של יום האיתות. זו עסקה של שבועות: יום אחד לא מכריע.";
     if (w.level === "soft") return "⚠ " + when + ": " + (w.candle
       ? "נר " + red + " (המחיר " + (w.sh ? "מעל" : "מתחת ל") + "פתיחה), אבל עוד " + (w.sh ? "מתחת ל" : "מעל ה") + "סגירה הקודמת"
       : "המחיר " + (w.sh ? "מעל" : "מתחת ל") + "סגירה הקודמת" + pct + ", אבל " + (w.sh ? "יורד מ" : "עולה מ") + "הפתיחה") + ".";
@@ -325,7 +400,7 @@
     const t = el._t;
     const q = t ? freshQuote(t.symbol) : null;
     const mk = S.qMarkets[t ? t.market : ""] || {};
-    const w = liveAllowed() || (q && !mk.open) ? againstOf(t, q, mk.open) : null;
+    const w = liveAllowed() || (q && !mk.open) ? againstOf(t, q, t && openNow(q, t.market)) : null;
     el.className = "livewarn" + (w ? " lw-" + w.level : "");
     if (!w) { el.replaceChildren(); return; }
     const at = w.open && q.time ? " · נכון ל-" + clockOf(q.time) : "";
@@ -349,13 +424,16 @@
   // day's close for a long) and the price keeps going against it now, or when the price is past the stop. The
   // list says how many left it, with a button that shows them again. The scan itself drops such signals of days
   // ago too (engines.turned_against), so this covers the days between scans.
-  function sessionsAfter(a, b) {
+  // 2.121: New York's holidays (Christmas, New Year) are not trading days: counted as one, a trade of the day before a
+  // holiday looked a day older, and an order's last day fell on a closed day
+  const closedOn = (d, market) => ((((S.state || {}).markets || {})[market] || {}).closed || []).includes(d.toISOString().slice(0, 10));
+  function sessionsAfter(a, b, market) {
     const d = new Date(String(a).slice(0, 10) + "T12:00:00Z"), end = new Date(String(b).slice(0, 10) + "T12:00:00Z");
     let n = 0;
     for (let k = 0; k < 40 && d < end; k++) {
       d.setUTCDate(d.getUTCDate() + 1);
       const wd = d.getUTCDay();
-      if (wd !== 0 && wd !== 6) n++;
+      if (wd !== 0 && wd !== 6 && !closedOn(d, market)) n++;
     }
     return n;
   }
@@ -364,7 +442,10 @@
     if (!t || !t.signal_date) return false;
     const q = freshQuote(t.symbol);
     if (!q || q.price === undefined || q.price === null || !q.date || !q.prev_close) return false;
-    if (sessionsAfter(t.signal_date, q.date) < 2) return false;
+    const sessions = sessionsAfter(t.signal_date, q.date, t.market);
+    if (t.sell) return sessions >= 2;                        // 2.126: its order was good for one session
+    if (sessions < 2) return false;
+    if (t.week && sessions < 5) return !!t.stop && (t.side === "short" ? Number(q.price) >= t.stop : Number(q.price) <= t.stop);   // a weekly trade is given a week
     const ref = Number(r.last_close || (r.plan || {}).entry || r.close || 0);
     if (!ref) return false;
     const sh = t.side === "short", px = Number(q.price), prev = Number(q.prev_close);
@@ -377,11 +458,14 @@
     const btn = h("button", { type: "button", class: "btn link", text: S.showGone ? "להסתיר אותן שוב" : (n === 1 ? "להציג אותה" : "להציג אותן"),
       onclick: () => { S.showGone = !S.showGone; renderResults(); } });
     return h("p", { class: "muted small gone-line", "data-help": "gone-trades",
-      "data-say": "עסקה שהמניה הולכת נגדה כבר יומיים יורדת מהרשימה: יום המסחר שאחרי האיתות נסגר נגד העסקה, והמחיר ממשיך נגדה גם עכשיו, או שהוא כבר עבר את הסטופ. ביום הראשון שאחרי האיתות העסקה רק מקבלת אזהרה אדומה, כי היום עוד יכול להתהפך. הכפתור מציג אותן שוב." },
-      (S.showGone ? "מוצגות גם " : "הוסרו מהרשימה ") + (n === 1 ? "עסקה אחת שהמניה הולכת נגדה" : n + " עסקאות שהמניה הולכת נגדן") + " כבר יומיים. ", btn);
+      "data-say": "עסקה שהמניה הולכת נגדה כבר יומיים יורדת מהרשימה: יום המסחר שאחרי האיתות נסגר נגד העסקה, והמחיר ממשיך נגדה גם עכשיו, או שהוא כבר עבר את הסטופ. ביום הראשון שאחרי האיתות העסקה רק מקבלת אזהרה אדומה, כי היום עוד יכול להתהפך." +
+        (runWeek() ? " עסקה מהגרף השבועי מקבלת שבוע מסחר ולא יומיים, אלא אם המחיר עבר את הסטופ. שורט של זינוק במניה חלשה יורד אחרי יום המסחר היחיד שלו." : "") + " הכפתור מציג אותן שוב." },
+      (S.showGone ? "מוצגות גם " : "הוסרו מהרשימה ") + (runWeek()
+        ? (n === 1 ? "עסקה אחת שהמניה הולכת נגדה, או שהזמן שלה עבר. " : n + " עסקאות שהמניה הולכת נגדן, או שהזמן שלהן עבר. ")
+        : (n === 1 ? "עסקה אחת שהמניה הולכת נגדה" : n + " עסקאות שהמניה הולכת נגדן") + " כבר יומיים. "), btn);
   }
   // 2.99: the order of a long or short list by quality and by the live price (see the results' sort)
-  const LIVE_TIER = { ok: 0, none: 1, soft: 2, against: 3, stop: 4 };
+  const LIVE_TIER = { ok: 0, none: 1, wait: 1, soft: 2, against: 3, stop: 4, done: 5 };
   function liveOrder(g) {
     const cache = new Map();
     const of = (r) => {
@@ -393,7 +477,7 @@
       if (S.showGone && goneOf(r)) tier = 5;
       let move = 0;
       if (q && q.price !== undefined && q.price !== null && q.prev_close && (!r.signal_date || String(q.date || "").slice(0, 10) > String(r.signal_date).slice(0, 10))) {
-        move = (q.price / q.prev_close - 1) * 100 * (g === "short" ? -1 : 1);
+        move = (q.price / q.prev_close - 1) * 100 * (g === "short" && !(t && t.sell) ? -1 : 1);      // a sale that waits higher: up is toward it
       }
       const v = { tier: tier, move: move };
       cache.set(r, v);
@@ -407,29 +491,38 @@
     // 2.93: a warning line of a trade the results' prices do not cover (an alert, the simulator) asks for its own
     const runQ = (S.live && S.run && S.liveFor === S.run.id && S.live.quotes) || {};
     const warns = [...document.querySelectorAll("[data-warn]")].filter((e) => !runQ[e.dataset.warn] && e.parentElement && e.parentElement.getClientRects().length);
-    if (!els.length && !warns.length) return;
+    const charts = [...LIVE_CHARTS].filter((c) => c.on()).map((c) => c.symbol);          // 2.121
+    if (!els.length && !warns.length && !charts.length) return;
     // 2.96: the ones waiting longest first, so a long list is covered in turns (it always asked for the same first 10)
     const now = Date.now();
+    const all = [...new Set(charts.concat(els.map((e) => e.dataset.live), warns.map((e) => e.dataset.warn)))];
+    // 2.112: the simulator's live trades every 5 seconds while their market trades, when they fit in one request
+    const fast = S.tab === "sim" && all.length <= 10 ? LIVE_FAST_MS : LIVE_OPEN_MS;
     const isDue = (sym) => {
       const q = S.quotes[sym];
       if (!q) return true;
       const m = S.qMarkets[marketOf(sym)] || {};
-      return now - q.at >= (m.open ? LIVE_OPEN_MS : LIVE_CLOSED_MS);
+      return now - q.at >= (m.open ? fast : LIVE_CLOSED_MS);
     };
-    const all = [...new Set(els.map((e) => e.dataset.live).concat(warns.map((e) => e.dataset.warn)))];
-    const due = all.filter(isDue).sort((a, b) => ((S.quotes[a] || {}).at || 0) - ((S.quotes[b] || {}).at || 0));
+    const top = new Set([...LIVE_CHARTS].filter((c) => c.big && c.on()).map((c) => c.symbol));        // the chart on the whole screen first
+    const due = all.filter(isDue).sort((a, b) => top.has(b) - top.has(a) || ((S.quotes[a] || {}).at || 0) - ((S.quotes[b] || {}).at || 0));
     if (!due.length) return;
     const syms = due.slice(0, 10);
     S.qBusy = true;
     try {
       const res = await api("/api/quotes?s=" + encodeURIComponent(syms.join(",")));
       Object.assign(S.qMarkets, (res && res.markets) || {});
-      for (const sym of syms) S.quotes[sym] = Object.assign({}, ((res && res.quotes) || {})[sym] || S.quotes[sym] || {}, { at: Date.now() });
+      // "at": when it was asked for; "got": when a price came (an answer without this stock keeps the old price, and its hour)
+      for (const sym of syms) {
+        const q = ((res && res.quotes) || {})[sym];
+        S.quotes[sym] = Object.assign({}, q || S.quotes[sym] || {}, { at: Date.now(), got: q ? Date.now() : (S.quotes[sym] || {}).got });
+      }
     } catch (e) {
       for (const sym of syms) S.quotes[sym] = Object.assign({}, S.quotes[sym] || {}, { at: Date.now() });
     } finally { S.qBusy = false; }
     for (const el of document.querySelectorAll("[data-live]")) fillLive(el);
     fillWarns();
+    for (const fn of [...LIVE_CHARTS]) fn();
   }
   // a field the user is in, or has changed, keeps its screen from being drawn again under him
   function markFields(root) { for (const i of root.querySelectorAll("input, textarea, select")) i.dataset.v0 = i.type === "checkbox" ? String(i.checked) : i.value; }
@@ -511,6 +604,46 @@
     for (let v = Math.ceil(lo / step) * step; v <= hi + step * 1e-6; v += step) out.push(+v.toFixed(10));
     return out;
   }
+  // 2.124: a number on its way to another one: it starts softly, arrives softly and never passes it. c: { v: where it is, d: its
+  // speed }; dt: the time since the last frame; sec: about how long the way takes
+  function glideTo(c, to, dt, sec) {
+    const w = 2 / sec, k = w * dt, e = 1 / (1 + k + 0.48 * k * k + 0.235 * k * k * k), off = c.v - to, q = (c.d + w * off) * dt;
+    c.d = (c.d - w * q) * e; c.v = to + (off + q) * e;
+    if (off && (off > 0) !== (c.v - to > 0)) { c.v = to; c.d = 0; }
+  }
+  // a measure that grows or shrinks many times over (a candle ten times higher came in) goes at a steady pace: at most 9% in a
+  // sixtieth of a second
+  const PACE = 5.2;
+  function glideRange(lo, hi, toLo, toHi, dt) {
+    const lo0 = lo.v, s0 = hi.v - lo0, s1 = toHi - toLo, most = Math.exp(PACE * dt);
+    glideTo(lo, toLo, dt, GLIDE); glideTo(hi, toHi, dt, GLIDE);
+    const s2 = hi.v - lo.v;
+    if ((s2 <= s0 * most && s2 >= s0 / most) || Math.abs(s0 - s1) < 1e-9 * Math.abs(s1)) return;
+    // the price that stands still between the two ranges stays where it is, and the rest opens from it
+    const span = s2 > s0 ? s0 * most : s0 / most, v = toLo + (lo0 - toLo) * Math.min(1, Math.max(0, (span - s1) / (s0 - s1)));
+    lo.d = (v - lo0) / dt; hi.d = (v + span - lo0 - s0) / dt; lo.v = v; hi.v = v + span;
+  }
+  function glideScale(c, to, dt) {
+    const was = c.v, most = Math.exp(PACE * dt);
+    glideTo(c, to, dt, GLIDE);
+    const v = Math.min(was * most, Math.max(was / most, c.v));
+    if (v !== c.v) { c.v = v; c.d = (v - was) / dt; }
+  }
+  // 2.124: the range of a chart that is moved sideways. H: the range that is shown; T: what the candles on the screen need (lo0, hi0:
+  // with no room around them), its volume and the width of its numbers. On the move the range only opens, and only for a
+  // candle that does not fit; when it rests it stays as it is, unless the candles fill less than 60% of it
+  const HOLD_FILL = 0.6, GLIDE = 0.15;
+  function holdRange(H, T, moving) {
+    if (!H) return T;
+    const edge = (H.hi - H.lo) * 0.01, out = { lo: H.lo, hi: H.hi, vol: H.vol, r: H.r };
+    if (moving || (T.lo0 >= H.lo && T.hi0 <= H.hi && T.hi - T.lo >= HOLD_FILL * (H.hi - H.lo))) {
+      if (T.lo0 < H.lo + edge) out.lo = Math.min(H.lo, T.lo);
+      if (T.hi0 > H.hi - edge) out.hi = Math.max(H.hi, T.hi);
+    } else { out.lo = T.lo; out.hi = T.hi; }
+    if (T.vol > H.vol || (!moving && T.vol < HOLD_FILL * H.vol)) out.vol = T.vol;
+    if (T.r > H.r || (!moving && T.r < H.r - 12)) out.r = T.r;                            // a letter less in its numbers is not a reason to move everything
+    return out;
+  }
   function priceFmt(market) {
     return (v) => fmtNum(v, market === "TA" ? (Math.abs(v) >= 100 ? 0 : 1) : 2);
   }
@@ -538,9 +671,37 @@
     S.chartMode = m;
     try { localStorage.setItem("chartMode", m); } catch (e) { /* the choice lasts until the window closes */ }
   }
-  // 2.44, the Fibonacci ruler of a correction (pullback.fib): its zone, and whether its lines are on the chart
-  const FIB_ZONE = { shallow1: ["רדוד מאוד", "פחות מ-23.6%", "up"], shallow: ["רדוד", "23.6% עד 38.2%", "up"],
-    golden: ["אזור הזהב", "38.2% עד 61.8%", "up"], deep: ["עמוק", "61.8% עד 78.6%", "warn"], broken: ["עמוק מאוד", "יותר מ-78.6%", "neg"] };
+  // 2.44, the Fibonacci ruler of a correction (pullback.ruler), and whether its lines are on the chart.
+  // 2.121, user 2026-12-22: "in Fibonacci there is no need to mark less than 0.382 (150.45) and more than 0.618 (122.05);
+  // if it is inside the range it is a proper correction". Only the range is marked, and the words are his.
+  const FIB_RANGE = [[38.2, "0.382"], [50, "0.5"], [61.8, "0.618"]];
+  const fibName = (lv) => (FIB_RANGE.find((x) => x[0] === lv) || [])[1];
+  const fibIn = (levels) => (levels || []).filter(([lv]) => fibName(lv));                       // of a ruler's levels, those of the range
+  // what the ruler says of a correction that gave back ``pct`` of the move (as it is shown, to one digit). The same day:
+  // "show 'does not pass Fibonacci' when it is not in the range". It marks; it takes no stock off the recommendations
+  function fibSays(pct) {
+    const v = Math.round(pct * 10) / 10, shown = fmtNum(v, 1) + "%";
+    return v >= 38.2 && v <= 61.8
+      ? { ok: true, cls: "up", tag: "פיבונאצ'י " + shown + " · ✓\u00a0תיקון תקין", more: "✓\u00a0תיקון תקין: בתוך הטווח (0.382 עד 0.618)" }
+      : { ok: false, cls: "warn", tag: "לא עובר פיבונאצ'י · " + shown,
+          more: "לא עובר פיבונאצ'י: התיקון " + (v < 38.2 ? "רדוד ולא הגיע לטווח" : "עמוק ועבר את הטווח") + " (0.382 עד 0.618)" };
+  }
+  // 2.122: a ruler in words. ``fb``: what the scan or the chart measured - pct: how far back the correction went (null: there
+  // is none yet), up: the move is a rise, gone: the correction erased it, nothing is left to measure. A short whose
+  // chart already rises (his WDC) has its ruler on that rise, and that is said: it stands against the trade.
+  const fibOf = (r) => { const fb = (r.pb || {}).fib; return fb && fb.v === 2 ? fb : null; };        // a scan from before 2.122 measured something else
+  const fibAgainst = (fb, side) => side === "short" && !!fb.up && !fb.gone;
+  function fibRead(fb, side) {
+    if (fb.gone) {
+      const what = fb.up ? "התיקון מחק את כל העלייה" : "העלייה מחקה את כל הירידה";
+      return { ok: false, cls: "warn", tag: "לא עובר פיבונאצ'י", cell: "לא עובר: " + what,
+        more: "לא עובר פיבונאצ'י: " + what + (fb.up ? " (המחיר מתחת לכל השפלים של השנה האחרונה)" : " (המחיר מעל כל השיאים של השנה האחרונה)") };
+    }
+    if (fb.pct === null || fb.pct === undefined) return { ok: false, cls: "wait", tag: "", cell: "עוד אין תיקון", more: "עוד אין תיקון: המחיר " + (fb.up ? "בשיא" : "בשפל") + " האחרון" };
+    const z = fibSays(fb.pct), shown = fmtNum(Math.round(fb.pct * 10) / 10, 1) + "%";
+    const out = Object.assign({}, z, { cell: z.ok ? "✓\u00a0תיקון תקין · " + shown : "לא עובר: " + (fb.pct < 38.2 ? "רדוד" : "עמוק") + " · " + shown });
+    return fibAgainst(fb, side) ? Object.assign(out, { ok: false, cls: "warn", tag: "הגרף בעלייה, נגד השורט", fits: z.ok }) : out;
+  }
   function fibLines() {
     if (S.fibLines === undefined) { try { S.fibLines = localStorage.getItem("fibLines") === "1"; } catch (e) { S.fibLines = false; } }
     return S.fibLines;
@@ -549,32 +710,75 @@
     S.fibLines = !!on;
     try { localStorage.setItem("fibLines", on ? "1" : "0"); } catch (e) { /* lasts until the window closes */ }
   }
-  function fibShort(fb) {
-    const z = FIB_ZONE[fb.zone] || ["", "", ""];
-    return h("span", { class: z[2] === "neg" ? "neg" : z[2] === "warn" ? "warnc" : "" }, "פיבונאצ'י ", num(fmtNum(fb.pct, 1) + "%"), " · " + z[0]);
+  // 2.123, user 2026-12-23: "make an option for a full editing of the Fibonacci". What is drawn is his to choose: which levels,
+  // in which color, how thick and how far, with which words - one choice for every stock. The two points belong to each
+  // stock (loadFibPts). What the ruler says - a proper correction or not - stays on his range, 0.382 to 0.618, on the chart,
+  // on the cards and in the scan, whatever is drawn. A level is a share of the move, back from its end: 0 the end, 1 the
+  // start, under 0 past the end.
+  const FIB_ALL = [-0.618, -0.272, 0, 0.236, 0.382, 0.5, 0.618, 0.786, 1, 1.272, 1.618];
+  const FIB_HUES = [["violet", "סגול"], ["blue", "כחול"], ["teal", "טורקיז"], ["green", "ירוק"], ["gold", "זהב"], ["orange", "כתום"], ["red", "אדום"], ["pink", "ורוד"], ["gray", "אפור"]];
+  const inFibRange = (x) => x >= 0.382 && x <= 0.618;
+  const fibFresh = () => ({ lv: FIB_ALL.map((x) => ({ r: x, on: inFibRange(x), c: "violet" })), w: 2, line: "dash", wide: false, fill: "range", word: "ratio", price: true, diag: true });
+  function fibClean(x) {                               // what was kept, checked: anything that can not be read is as usual
+    const d = fibFresh();
+    if (!x || typeof x !== "object") return d;
+    const one = (v, list, or) => (list.includes(v) ? v : or), seen = new Map();
+    for (const q of Array.isArray(x.lv) ? x.lv : d.lv) {
+      const v = q && typeof q.r === "number" ? Math.round(q.r * 10000) / 10000 + 0 : NaN;
+      if (Number.isFinite(v) && v >= -5 && v <= 10 && !seen.has(v) && seen.size < 30) seen.set(v, { r: v, on: q.on === true, c: one(q.c, FIB_HUES.map((h) => h[0]), "violet") });
+    }
+    for (const v of FIB_ALL) if (!seen.has(v)) seen.set(v, { r: v, on: false, c: "violet" });
+    return { lv: [...seen.values()].sort((a, b) => a.r - b.r), w: one(x.w, [1, 2, 3], 2), line: one(x.line, ["dash", "solid", "dot"], "dash"), wide: x.wide === true,
+      fill: one(x.fill, ["none", "range", "all"], "range"), word: one(x.word, ["ratio", "pct"], "ratio"), price: x.price !== false, diag: x.diag !== false };
   }
-  // the ruler in a stock's details: every level's price, the one the correction reached, and what that is said to mean
+  function fibLook() {
+    if (!S.fibLook) { let kept = null; try { kept = JSON.parse(localStorage.getItem("fibLook") || "null"); } catch (e) { kept = null; } S.fibLook = fibClean(kept); }
+    return S.fibLook;
+  }
+  function setFibLook(next) {
+    S.fibLook = fibClean(next);
+    try { localStorage.setItem("fibLook", JSON.stringify(S.fibLook)); } catch (e) { /* lasts until the window closes */ }
+  }
+  const fibRatio = (x) => String(Math.round(x * 10000) / 10000).replace("-", "\u2212");
+  const fibWord = (x, look) => (look.word === "pct" ? fibRatio(x * 100) + "%" : fibRatio(x));
+  // the levels that are drawn, on these two points: {r, v: its price, c: its color}. A price is never under zero
+  function fibLevelsOf(P, look) { return look.lv.filter((q) => q.on).map((q) => ({ r: q.r, v: P.b.p - (P.b.p - P.a.p) * q.r, c: q.c })).filter((q) => q.v > 0); }
+  function fibShort(fb, side) {
+    const z = fibRead(fb, side);
+    return z.tag ? h("span", { class: z.ok ? "up" : "warnc", text: z.tag }) : null;
+  }
+  function fibMineSay(el) {
+    const sym = el.getAttribute("data-sym"), P = loadFibPts(sym, null), at = (q) => [num(fmtPrice(q.p, /\.TA$/.test(sym) ? "TA" : "US")), " (" + fmtDate(q.t, true) + ")"];
+    el.hidden = !P;
+    el.replaceChildren(...(P ? ["בגרף יש מדידה שסימנת ביד: מ-", ...at(P.a), " עד ", ...at(P.b), ". כאן ובסריקה המדידה היא של התוכנה."] : []));
+  }
+  // the ruler in a stock's details: the range's prices, where the correction stopped, and what was measured
   function fibBox(r) {
-    const b = r.pb || {}, fb = b.fib, g = r.group || "long";
-    if (!fb || g === "base") return null;
-    const z = FIB_ZONE[fb.zone] || ["", "", ""];
-    const up = g === "long", ext = up ? b.low : b.high;
-    const rows = [[0, fb.to, up ? "השיא לפני התיקון" : "השפל לפני התיקון"]].concat(fb.levels.map(([lv, p]) => [lv, p, ""]), [[100, fb.from, up ? "תחילת העלייה" : "תחילת הירידה"]]);
-    let at = rows.findIndex(([lv]) => lv > fb.pct);                  // where the correction's own line goes
-    if (at < 0) at = rows.length;
-    const line = (lv, price, word, cls) => h("tr", { class: cls || "" }, h("td", {}, num(fmtNum(lv, lv % 1 ? 1 : 0) + "%")), h("td", {}, num(fmtPrice(price, r.market))), h("td", { class: "small", text: word }));
-    const body = rows.map(([lv, p, w]) => line(lv, p, w));
-    body.splice(at, 0, line(fb.pct, ext, (up ? "תחתית התיקון" : "שיא התיקון") + " ◀ כאן נעצר", "fibhere"));
+    const g = r.group || "long", fb = fibOf(r);
+    if (g === "base" || !(r.pb || {}).fib) return null;
     const lines = h("input", { type: "checkbox", checked: fibLines() });
     lines.addEventListener("change", () => { setFibLines(lines.checked); renderResults(); });
-    return h("div", { class: "card fibbox" },
-      h("h3", { text: "סרגל פיבונאצ'י" }),
-      h("p", { class: "small" }, up ? "התיקון החזיר " : "העלייה בתיקון החזירה ", h("b", { class: "num", text: fmtNum(fb.pct, 1) + "%" }),
-        up ? " מהעלייה של 3 החודשים: " : " מהירידה של 3 החודשים: ", h("b", { class: z[2] === "neg" ? "neg" : z[2] === "warn" ? "warnc" : "up", text: z[0] + " (" + z[1] + ")" }), ". ",
-        fb.pct <= 61.8 ? "לפי הקריאה המקובלת של הסרגל, תיקון שלא עובר את 61.8% נחשב בריא." : fb.pct <= 78.6 ? "לפי הקריאה המקובלת של הסרגל, תיקון עמוק מ-61.8% כבר לא נחשב בריא." : "לפי הקריאה המקובלת של הסרגל, תיקון כזה מעמיד את המגמה בסימן שאלה."),
+    const head = h("h3", { text: "סרגל פיבונאצ'י" }), mine = h("p", { class: "small fib-mine", "data-sym": r.symbol });
+    fibMineSay(mine);
+    const tick = h("div", {}, h("div", { class: "fibbox-row" }, h("label", { class: "chk small" }, lines, " הצג את הטווח על הגרף"), h("button", { type: "button", class: "btn sm", "data-help": "fib-edit", text: "✎ עריכה על הגרף", onclick: (ev) => { ev.stopPropagation(); openExplorer(r, "fib"); } })), mine);
+    if (!fb) return h("div", { class: "card fibbox" }, head,
+      h("p", { class: "small", text: "הסריקה הזאת מלפני העדכון. מהסריקה הבאה יופיע כאן הסימון החדש: נמדד מהשפל האחרון עד השיא האחרון. בגרף זה כבר עובד." }), tick);
+    const z = fibRead(fb, g), up = fb.up, against = fibAgainst(fb, g), day = (d) => " (" + fmtDate(d, true) + ")";
+    if (fb.gone || fb.pct === null) return h("div", { class: "card fibbox" }, head, h("p", { class: "small" }, h("b", { class: fb.gone ? "warnc" : "", text: z.more }), "."), tick);
+    const line = (name, price, word, cls) => h("tr", { class: cls || "" }, h("td", {}, num(name)), h("td", {}, num(fmtPrice(price, r.market))), h("td", { class: "small", text: word }));
+    const rows = fibIn(fb.levels), body = rows.map(([lv, p]) => line(fibName(lv), p, ""));
+    let at = rows.findIndex(([lv]) => lv > fb.pct);                  // where the correction's own line goes
+    if (at < 0) at = rows.length;
+    body.splice(at, 0, line(fmtNum(fb.pct / 100, 3), fb.back, (up ? "תחתית התיקון" : "שיא התיקון") + " ◀ כאן נעצר", "fibhere"));
+    const pct = h("b", { class: "num", text: fmtNum(fb.pct, 1) + "%" });
+    return h("div", { class: "card fibbox" }, head,
+      against ? h("p", { class: "small" }, h("b", { class: "warnc", text: "הגרף כבר בעלייה, נגד השורט" }), ": השפל האחרון והשיא האחרון גבוהים מהקודמים. לכן נמדדה העלייה האחרונה. הירידה מאז החזירה ", pct, " ממנה",
+          z.fits ? ", תיקון תקין של עלייה." : fb.pct < 38.2 ? ", תיקון רדוד." : ", יותר מתיקון תקין.")
+        : h("p", { class: "small" }, up ? "התיקון החזיר " : "העלייה בתיקון החזירה ", pct, up ? " מהעלייה האחרונה. " : " מהירידה האחרונה. ", h("b", { class: z.ok ? "up" : "warnc", text: z.more }), "."),
       h("table", { class: "plain fibtable" }, h("thead", {}, h("tr", {}, ["רמה", "מחיר", ""].map((t) => h("th", { scope: "col", text: t })))), h("tbody", {}, ...body)),
-      h("label", { class: "chk small" }, lines, " הצג את הרמות כקווים על הגרף"),
-      h("p", { class: "muted small", text: "העלייה נמדדת מהנקודה הנמוכה ביותר מתחילת 3 החודשים השלמים האחרונים ועד השיא שלפני התיקון" + (up ? "" : " (בשורט: מהנקודה הגבוהה ביותר עד השפל)") + ". זו מוסכמה של ניתוח טכני, לא חוק: בדיקת העבר מודדת אם היא באמת עוזרת." + (up ? "" : " השורט לא נכלל בבדיקת העבר, ולכן אצלו זה מידע בלבד.") }));
+      tick,
+      h("p", { class: "muted small" }, "ביום הסריקה נמדד " + (up ? "מהשפל האחרון, " : "מהשיא האחרון, "), num(fmtPrice(fb.from, r.market)), day(fb.from_date), up ? ", עד השיא האחרון, " : ", עד השפל האחרון, ", num(fmtPrice(fb.to, r.market)), day(fb.to_date),
+        ". בגרף המדידה מתעדכנת עם המחיר. זה סימון בלבד: הסריקה לא מסננת לפיו, אלא אם תפעיל את זה במסך \"מסננים\"."));
   }
   function modeSwitch(mode, onChange) {
     const seg = h("div", { class: "modeseg", role: "group", "aria-label": "סוג הגרף" },
@@ -589,19 +793,81 @@
     return seg;
   }
   // Draws o/h/l/c as candles (or the closes as a line) into group g. x(i) and y(price) place them.
+  const r3 = (v) => Math.round(v * 1000) / 1000, r1 = (v) => Math.round(v * 10) / 10;
   function drawOHLC(g, mode, d, x, y, bw, lineClass) {
     while (g.firstChild) g.removeChild(g.firstChild);
     const n = d.close.length, ok = Array.isArray(d.open) && Array.isArray(d.high) && Array.isArray(d.low) && d.low.length === n && d.open.length === n;
     if (mode === "candles" && ok) {
+      // 2.124: one shape of all the wicks and one of all the bodies, for each color, instead of two elements a candle: a
+      // chart under a moving finger is drawn again with every frame
+      const wick = { up: "", down: "" }, body = { up: "", down: "" }, wide = r3(bw);
       for (let i = 0; i < n; i++) {
-        const cls = d.close[i] >= d.open[i] ? "up" : "down";
-        g.append(s("line", { class: "pc-wick " + cls, x1: x(i), x2: x(i), y1: y(d.high[i]), y2: y(d.low[i]) }));
+        const cls = d.close[i] >= d.open[i] ? "up" : "down", cx = x(i), y1 = y(d.high[i]), y2 = y(d.low[i]);
         const top = y(Math.max(d.open[i], d.close[i])), bh = Math.max(1, y(Math.min(d.open[i], d.close[i])) - top);
-        g.append(s("rect", { class: "pc-body " + cls, x: x(i) - bw / 2, y: top, width: bw, height: bh }));
+        if (!Number.isFinite(cx + y1 + y2 + top + bh)) continue;                      // a day without a price: only it is missing
+        wick[cls] += "M" + r3(cx) + " " + r3(y1) + "V" + r3(y2);
+        body[cls] += "M" + r3(cx - bw / 2) + " " + r3(top) + "h" + wide + "v" + r3(bh) + "h-" + wide + "z";
       }
+      for (const cls of ["up", "down"]) if (wick[cls]) g.append(s("path", { class: "pc-wick " + cls, d: wick[cls], fill: "none" }), s("path", { class: "pc-body " + cls, d: body[cls] }));
     } else {
       g.append(s("path", { class: lineClass || "pc-line", d: d.close.map((v, i) => (i ? "L" : "M") + x(i).toFixed(1) + " " + y(v).toFixed(1)).join(""), fill: "none" }));
     }
+  }
+  // 2.116: the scan's list arrives without each stock's 90 days of candles (they were about 60% of it, and the list
+  // holds every stock the scan checked). The small charts on the screen ask for theirs together (one request for
+  // all that are drawn), and an opened stock for its own; each arrives once and stays with its row.
+  const FULL = { wait: new Map(), timer: null, busy: false };
+  function hasChart(r) { return !!(r && r.chart && Array.isArray(r.chart.closes)); }
+  function needFull(r) { return !!(r && r.chart && r.chart.lite && r._rid && !hasChart(r)); }
+  function ensureFull(r) {
+    if (!needFull(r)) return Promise.resolve(r);
+    let w = FULL.wait.get(r._rid);
+    if (!w) { w = { rows: new Set(), done: [] }; FULL.wait.set(r._rid, w); }
+    w.rows.add(r);
+    const p = new Promise((ok, no) => w.done.push([ok, no]));
+    if (!FULL.timer) FULL.timer = setTimeout(loadFull, 15);
+    return p;
+  }
+  async function loadFull() {
+    FULL.timer = null;
+    if (FULL.busy) { FULL.timer = setTimeout(loadFull, 60); return; }
+    const items = [...FULL.wait.entries()].slice(0, 300);
+    if (!items.length) return;
+    for (const [rid] of items) FULL.wait.delete(rid);
+    FULL.busy = true;
+    try {
+      const got = (await api("/api/run_rows", { rids: items.map(([rid]) => rid) })).rows || {};
+      for (const [rid, w] of items) {
+        const full = got[String(rid)];
+        if (full && full.chart) {
+          for (const r of w.rows) r.chart = full.chart;
+          document.querySelectorAll('.spark-wait[data-rid="' + rid + '"]').forEach((el) => el.replaceWith(sparkline(full.chart)));
+        }
+        w.done.forEach(([ok]) => ok());
+      }
+    } catch (e) {
+      for (const [, w] of items) w.done.forEach(([, no]) => no(e));
+    } finally {
+      FULL.busy = false;
+      if (FULL.wait.size && !FULL.timer) FULL.timer = setTimeout(loadFull, 15);
+    }
+  }
+  // the small chart of a row: drawn now, or a place of the same size that the chart fills when it arrives
+  function sparkOf(r) {
+    if (!r || !r.chart) return null;
+    if (hasChart(r)) return sparkline(r.chart);
+    if (!needFull(r)) return null;
+    ensureFull(r).catch(() => {});
+    return h("span", { class: "spark-wait", "data-rid": String(r._rid), "aria-hidden": "true" });
+  }
+  // a chart of an opened stock: drawn now, or "loading" until its candles arrive
+  function chartOrLoad(r, draw) {
+    if (!r || !r.chart) return null;
+    if (hasChart(r)) return draw();
+    const box = h("div", { class: "chart-wait muted small", text: "טוען את הגרף..." });
+    ensureFull(r).then(() => { if (box.isConnected && hasChart(r)) box.replaceWith(draw()); })
+      .catch(() => { box.textContent = "הגרף לא נטען. אפשר לפתוח את המניה שוב."; });
+    return box;
   }
   function sparkline(chart) {
     const w = 120, hgt = 34, from = Math.max(0, chart.closes.length - 60);
@@ -609,7 +875,7 @@
     const svg = s("svg", { class: "spark", width: w, height: hgt, viewBox: "0 0 " + w + " " + hgt, role: "img" });
     const d0 = (chart.dates || [])[from], d1 = (chart.dates || [])[chart.dates ? chart.dates.length - 1 : 0];
     const first = sc.closes[0], last = sc.closes[sc.closes.length - 1], net = first ? (last / first - 1) * 100 : 0;
-    const tt = s("title"); tt.textContent = sc.closes.length + " ימי המסחר האחרונים" + (d0 ? " (" + fmtDate(d0) + " עד " + fmtDate(d1) + ")" : "") + ": " + (net >= 0 ? "+" : "") + net.toFixed(1) + "%";
+    const tt = s("title"); tt.textContent = sc.closes.length + (chart.frame === "week" ? " השבועות האחרונים" : " ימי המסחר האחרונים") + (d0 ? " (" + fmtDate(d0) + " עד " + fmtDate(d1) + ")" : "") + ": " + (net >= 0 ? "+" : "") + net.toFixed(1) + "%";
     svg.append(tt);
     svg.setAttribute("aria-label", tt.textContent);
     const b0 = Math.max(0, chart.base_start - from), bi = chart.breakout - from;
@@ -895,7 +1161,7 @@
     const mv = it.move ? "המחיר הגיב: " + (it.move.pct > 0 ? "+" : "") + it.move.pct + "% ב-" + fmtDate(it.move.date, true) + ", מחזור פי " + it.move.vol_x
       : it.move === null ? "המחיר לא הגיב בחדות, לא נספרה בציון" : "";
     return h("li", { class: good ? "pass" : "fail" }, h("span", { class: "ic", text: good ? "✓" : "✕" }),
-      h("div", {}, h("div", { class: "fname" }, it.url ? h("a", { href: it.url, target: "_blank", rel: "noopener", class: "ltr", text: it.headline }) : h("span", { class: "ltr", text: it.headline })),
+      h("div", {}, h("div", { class: "fname" }, webUrl(it.url) ? h("a", { href: webUrl(it.url), target: "_blank", rel: "noopener noreferrer", class: "ltr", text: it.headline }) : h("span", { class: "ltr", text: it.headline })),
         h("div", { class: "ftext", text: (cat ? cat + " · " : "") + fmtStamp(it.at) + (it.source ? " · " + it.source : "") + by }),
         mv ? h("div", { class: "ftext " + (it.move ? "" : "muted"), text: mv }) : null), h("span", {}));
   }
@@ -939,7 +1205,7 @@
       h("td", {}, r.vol_ratio === null || r.vol_ratio === undefined ? "–" : ["פי ", num(fmtNum(r.vol_ratio, 1))]),
       h("td", { class: "c-drop" }, r.drop === null || r.drop === undefined ? "–" : num(fmtNum(r.drop, 0) + "%")),
       h("td", { class: "c-base" }, num(String(r.base_days)), " ימים", h("div", { class: "muted small" }, "גובה ", num(fmtNum(r.base_height, 1) + "%"))),
-      h("td", { class: "c-spark" }, r.chart ? sparkline(r.chart) : null));
+      h("td", { class: "c-spark" }, sparkOf(r)));
     const toggle = () => { if (S.open.has(key)) S.open.delete(key); else S.open.add(key); renderResults(); };
     tr.addEventListener("click", toggle);
     tr.addEventListener("keydown", (ev) => { if (ev.key === "Enter" || ev.key === " ") { ev.preventDefault(); toggle(); } });
@@ -997,7 +1263,7 @@
       tvTop, newsBox(r), cautionBox(r), planBox(r), whyBox(r),
       h("div", { class: "detail-grid" },
         h("div", {}, h("h3", { text: "איך המניה עומדת בכל מסנן" }), list),
-        h("div", {}, r.chart ? detailChart(r) : null, trendChart(r), facts, links)));
+        h("div", {}, chartOrLoad(r, () => detailChart(r)), trendChart(r), facts, links)));
   }
   // Did the breakout have company in its index and its sector. Information only: it does not move the score.
   function backingFacts(r, fact) {
@@ -1024,17 +1290,21 @@
     if (!p) return null;
     if (p.formula_id) return fmPlanBox(r);
     const cell = (label, value, cls) => h("div", { class: "pcell " + (cls || "") }, h("span", { class: "muted", text: label }), h("b", {}, value));
+    const higher = sellsHigher(p);                 // 2.126: sold only over the close, in the next session alone
+    const nextDay = higher ? addTradingDays(r.signal_date, 1, r.market) : null;
     return h("div", { class: "plan" },
       h("h3", { text: p.early ? "הצעת עסקה מוקדמת לשורט (1:1)" : p.engine ? "תוכנית עסקה: " + ((ENGINE_NAME[p.side === "short" ? "short" : "long"] || {})[p.engine] || p.engine) : "תוכנית עסקה מוצעת" }),
       h("div", { class: "plan-grid" },
-        cell(p.side === "short" ? "מכירה בחסר (סגירה אחרונה)" : "כניסה (סגירה אחרונה)", num(fmtPrice(p.entry, r.market))),
+        higher ? cell("מכירה בחסר, רק במחיר הזה או גבוה יותר", [num(fmtPrice(p.limit, r.market)), " ", h("span", { class: "muted small" }, "(", num("+" + fmtNum(p.over_pct, 1) + "%"), " מהסגירה)")])
+          : cell(p.side === "short" ? "מכירה בחסר (סגירה אחרונה)" : "כניסה (סגירה אחרונה)", num(fmtPrice(p.entry, r.market))),
+        higher ? cell("תוקף הפקודה", nextDay ? ["רק ביום המסחר הבא, ", num(fmtDate(nextDay, true))] : "רק ביום המסחר הבא") : null,
         cell(p.side === "short" ? "סטופ: יציאה אם עולה ל-" : "סטופ: יציאה אם יורד ל-", [num(fmtPrice(p.stop, r.market)), " ", h("span", { class: "muted num", text: "(" + (p.side === "short" ? "+" : "−") + fmtNum(p.risk_pct, 1) + "%)" })], "stop"),
         p.exit_ma ? cell("יציאה", maExitWords(p), "goal")
           : cell("יעד", [num(fmtPrice(p.target, r.market)), " ", h("span", { class: "muted num", text: "(" + (p.side === "short" ? "−" : "+") + fmtNum(p.reward_pct, 1) + "%)" })], "goal"),
         p.exit_ma ? cell("סיכון מול רווח", "אין יעד: הרווח לא מוגבל מראש") : cell("סיכון מול רווח", "1 : " + fmtNum(p.reward_r, 1)),
         cell("גודל פוזיציה לסיכון של " + fmtNum(p.risk_per_trade_pct || 1, (p.risk_per_trade_pct || 1) % 1 ? 1 : 0) + "% מההון", "עד " + fmtNum(p.size_pct, 0) + "% מההון")),
-      h("details", { class: "more" }, h("summary", { text: p.exit_ma ? "למה הסטופ כאן, ואיך יוצאים?" : "למה הסטופ והיעד כאן?" }), h("p", { class: "hint", text: p.exit_ma ? maExitWhy(p)
-        : p.engine ? engineWhy(p)
+      h("details", { class: "more" }, h("summary", { text: higher ? "למה המחיר הזה, הסטופ הזה, ואיך יוצאים?" : p.exit_ma ? "למה הסטופ כאן, ואיך יוצאים?" : "למה הסטופ והיעד כאן?" }), p.engine === "spike" ? h("p", { class: "hint" }, ...richText(spikeWhy(r))) : h("p", { class: "hint", text: p.exit_ma ? maExitWhy(p)
+        : p.engine ? engineWhy(p, isWeek(r))
         : p.side === "short"
         ? "עסקת שורט: מוכרים בחסר עכשיו וקונים בחזרה מאוחר יותר. הסטופ בדיוק בשיא התיקון כלפי מעלה; היעד רחוק מהלימיט בדיוק כמו הסטופ, 1:1. בשורט ההפסד בפער פתיחה מעל הסטופ יכול להיות גדול, והברוקר גובה עמלת השאלה על המניות. זו הצעת חישוב ולא ייעוץ השקעות. התנאים האלה עוד לא נבדקו על נתוני עבר."
         : p.stop_basis === "correction_low"
@@ -1049,20 +1319,47 @@
       p.stop_basis === "correction_low" || p.side === "short" || p.engine ? null : h("p", { class: "hint", text: VALIDATION_NOTE })),
       simOpenButton(r), tvTradeButton({ symbol: r.symbol, market: r.market, side: p.side || "long", limit: p.limit || p.entry * (p.side === "short" ? 0.99 : 1.01),
         stop: p.stop, target: p.target, exit_ma: p.exit_ma || null, valid_days: p.valid_days || 2, max_days: p.max_days || 30, shares: sizing(r).shares || null, early: !!p.early,
+        over_pct: higher ? p.over_pct : null,
         signal_date: r.signal_date || (((r.chart || {}).dates || []).slice(-1)[0]), sector: r.sector || null, earnings: r.next_earnings_date || null }),
       sizeBox(r), h("details", { class: "more bg-wrap" }, h("summary", { text: "איך לבצע את זה בברוקר שלך, צעד אחר צעד" }),
         brokerGuide({ market: r.market, side: p.side || "long", limit: p.limit || p.entry * (p.side === "short" ? 0.99 : 1.01), stop: p.stop, target: p.target,
-          exit_ma: p.exit_ma || null, valid_days: p.valid_days || 2, max_days: p.max_days || 30, shares: sizing(r).shares || null,
+          over_pct: higher ? p.over_pct : null, exit_ma: p.exit_ma || null, valid_days: p.valid_days || 2, max_days: p.max_days || 30, shares: sizing(r).shares || null,
           signal_date: r.signal_date || (((r.chart || {}).dates || []).slice(-1)[0]) })));
   }
   // 2.79: why the stop and the target of a plan of one of the new engines are where they are
-  function engineWhy(p) {
-    const sh = p.side === "short";
+  function engineWhy(p, week) {
+    const sh = p.side === "short", side = sh ? "short" : "long";
+    const pad = engineNum(p.engine, side, "stop_atr", week), most = engineNum(p.engine, side, "max_risk_pct", week);
     const line = { breakout: sh ? "קו התמיכה שנשבר" : "קו ההתנגדות שנפרץ", bounce: sh ? "קו ההתנגדות שהמחיר נדחה ממנו" : "קו התמיכה שהמחיר קפץ ממנו",
       retest: sh ? "התמיכה שנשברה וחזרה להיבדק מלמטה" : "ההתנגדות שנפרצה וחזרה להיבדק כתמיכה" }[p.engine] || "הקו";
-    return "הסטופ חצי ATR " + (sh ? "מעל " : "מתחת ל") + line + ": אם המחיר חוזר מעבר לקו, הרעיון נכשל. היעד רחוק מהכניסה פי " + fmtNum(p.reward_r || 2, 1) +
-      " מהסטופ. עסקה שהסטופ שלה רחוק יותר מ-10% לא מוצעת. " + (sh ? "בשורט ההפסד בפער פתיחה מעל הסטופ יכול להיות גדול, והברוקר גובה עמלת השאלה. " : "") +
-      "המנוע הזה חדש, והתוצאות שלו נרשמות בנפרד בלוח התוצאות. זו הצעת חישוב ולא ייעוץ השקעות.";
+    return "הסטופ " + (pad ? (pad === 0.5 ? "חצי" : fmtNum(pad, 1)) + " ATR (התנודה ה" + (week ? "שבועית" : "יומית") + " הרגילה) " : "") + (sh ? "מעל " : "מתחת ל") + line +
+      ": אם המחיר חוזר מעבר לקו, הרעיון נכשל. היעד רחוק מהכניסה פי " + fmtNum(p.reward_r || 2, 1) + " מהסטופ. " +
+      (most ? "עסקה שהסטופ שלה רחוק יותר מ-" + fmtNum(most, 0) + "% לא מוצעת. " : "") +
+      (week && !sh ? "עסקה מהגרף השבועי יכולה להישאר פתוחה עד " + (p.max_days || 120) + " ימי מסחר. " : "") +
+      (sh ? "בשורט ההפסד בפער פתיחה מעל הסטופ יכול להיות גדול, והברוקר גובה עמלת השאלה. " : "") +
+      "התוצאות של כל מנוע נרשמות בנפרד בלוח התוצאות. זו הצעת חישוב ולא ייעוץ השקעות.";
+  }
+  // 2.126: one number of an engine as the person set it (or its default), of one chart
+  function engineNum(engine, side, key, week) {
+    const all = (S.state.engine_params_by || {})[week ? "week" : "day"] || S.state.engine_params || {};
+    const row = (all[engine] || []).find((x) => x.key === key);
+    const e = ((S.state || {}).settings || {}).engines || {};
+    const [long, short] = week ? ["params_week", "params_short_week"] : ["params", "params_short"];
+    const from = side === "short" && e[short] && typeof e[short] === "object" ? e[short] : e[long] || {};
+    const v = (from[engine] || {})[key];
+    return v !== undefined && v !== null && v !== "" ? Number(v) : row ? Number(row.default) : null;
+  }
+  // 2.126: the short that is sold only higher: why this price, this stop and this way out, and how it did in the past
+  function spikeTested() {
+    const t = (S.state || {}).spike_tested;
+    return t ? "בבדיקה על השנתיים האחרונות, עם ההגדרות הרגילות: " + t.n + " עסקאות ב-" + t.days + " ימים כאלה, " + t.won + "% ברווח, בממוצע " + rSigned(t.avg_r) + " לעסקה אחרי עלויות (בלי עמלת השאלה). תוצאות העבר לא מבטיחות את העתיד. " : "";
+  }
+  function spikeWhy(r) {
+    const p = r.plan, lim = engineNum("spike", "short", "limit_atr"), st = engineNum("spike", "short", "stop_atr");
+    return "המניה חלשה וזינקה כמה ימים ברצף, ביום שבו הרבה מניות כאלה זינקו יחד. לא מוכרים במחיר של עכשיו: הפקודה מחכה " + (lim ? fmtNum(lim, 2) + " ATR (התנודה היומית הרגילה) " : "") +
+      "מעל הסגירה, ליום המסחר הבא בלבד. אם המחיר לא מגיע לשם, אין עסקה ולא רודפים אחריו. הסטופ " + fmtNum(st, 2) + " ATR מעל מחיר המכירה. אין יעד: בערב הראשון שבו המניה נסגרת מתחת לממוצע של " + (p.exit_ma || 5) +
+      " ימים קונים בחזרה בפתיחה של מחר, ולכל היותר אחרי " + (p.max_days || 10) + " ימי מסחר. " + spikeTested() +
+      "בשורט ההפסד בפער פתיחה מעל הסטופ יכול להיות גדול, הברוקר גובה עמלת השאלה, ולא תמיד יש לו את המניה להשאיל. זו הצעת חישוב ולא ייעוץ השקעות.";
   }
   // 2.71: the plan of a formula of the discovery engine - exactly the orders the engine measured
   function fmHoldWords(p, short) {
@@ -1178,29 +1475,6 @@
       h("p", { class: "hint", text: (z.capped ? "הכמות הוגבלה כי הפוזיציה לא תעבור " + fmtNum(z.maxPos, 0) + "% מהחשבון. " : "") +
         "בפתיחה בפער מתחת לסטופ ההפסד יכול להיות גדול יותר. העלות היא " + fmtNum(100 * z.cost / z.acct, 0) + "% מהחשבון: החשבון מספיק ל-" + Math.max(1, Math.floor(z.acct / z.cost)) + " פוזיציות בגודל כזה במקביל, והתוכנה מציגה כמה מניות חדשות ביום. ודא שהסכום פנוי לפני שאתה שולח פקודה." }));
   }
-  // The plan as the orders a broker takes. The simulator follows exactly these, so what is simulated is what
-  // was recommended, and the user can place the same three orders himself.
-  function planOrders(p) {
-    const limit = p.limit || p.entry * 1.01, days = p.valid_days || 2, maxDays = p.max_days || 30;
-    if (p.exit_ma) {
-      const sh = p.side === "short";
-      return [
-        ["כניסה", sh ? "Sell Limit (Short)" : "Buy Limit", limit, "GTD " + days, (sh ? "מכירה בחסר בפקודת לימיט, לא מתחת למחיר הזה" : "קנייה בפקודת לימיט עד המחיר הזה") + ", בתוקף ל-" + days + " ימי מסחר. לא רודפים אחרי המחיר."],
-        ["סטופ לוס", sh ? "Buy Stop" : "Sell Stop", p.stop, "GTC", (sh ? "קנייה בחזרה" : "מכירה") + " בפקודת סטופ. בפתיחה בפער מעבר לסטופ, במחיר הפתיחה."],
-        ["יציאה", "Market on Open", null, "OPG", maExitWords(p) + ". התוכנה תתריע באותו ערב."],
-        ["יציאה בזמן", "Market on Close", null, "", "אם אחרי " + maxDays + " ימי מסחר העסקה עוד פתוחה: " + (sh ? "קנייה בחזרה" : "מכירה") + " בשוק בסגירה."]];
-    }
-    if (p.side === "short") return [
-      ["כניסה", "Sell Limit (Short)", limit, "GTD " + days, "מכירה בחסר בפקודת לימיט, לא מתחת למחיר הזה, בתוקף ל-" + days + " ימי מסחר. אם המניה נפתחת מתחתיו, לא רודפים אחריה."],
-      ["סטופ לוס", "Buy Stop", p.stop, "GTC", "קנייה בחזרה בפקודת סטופ אם המחיר עולה לשם. בפתיחה בפער מעל הסטופ, הקנייה תתבצע במחיר הפתיחה."],
-      ["יעד", "Buy Limit", p.target, "GTC", "קנייה בחזרה בפקודת לימיט ביעד. בפתיחה בפער מתחת ליעד, הקנייה תתבצע במחיר הפתיחה."],
-      ["יציאה בזמן", "Market on Close", null, "", "אם אחרי " + maxDays + " ימי מסחר לא הגיעה לסטופ ולא ליעד: קנייה בחזרה בשוק בסגירה."]];
-    return [
-      ["כניסה", "Buy Limit", limit, "GTD " + days, "קנייה בפקודת לימיט עד המחיר הזה, בתוקף ל-" + days + " ימי מסחר. אם המניה נפתחת מעליו, לא רודפים אחריה."],
-      ["סטופ לוס", "Sell Stop", p.stop, "GTC", "מכירה בפקודת סטופ. בפתיחה בפער מתחת לסטופ, המכירה תתבצע במחיר הפתיחה."],
-      ["יעד", "Sell Limit", p.target, "GTC", "מכירה בפקודת לימיט. בפתיחה בפער מעל היעד, המכירה תתבצע במחיר הפתיחה."],
-      ["יציאה בזמן", "Market on Close", null, "", "אם אחרי " + maxDays + " ימי מסחר לא הגיעה לסטופ ולא ליעד: מכירה בשוק בסגירה."]];
-  }
   // One tap: the plan above opens in the simulator as it is (2.33.1: shown under the plan, not inside the orders)
   function simRow(r) {
     const dates = (r.chart || {}).dates || [];
@@ -1212,6 +1486,7 @@
     return { symbol: r.symbol, market: r.market, name: r.name, tier: r.tier, score: r.score, plan: rr.plan, group: r.group,
              filters: r.filters, signal_date: r.signal_date || dates[dates.length - 1], shares: rr.plan ? sizing(rr).shares || null : null,
              pb: r.pb || null, market_cap: r.market_cap, sector: r.sector, turnover: r.turnover, formula: r.formula || null,
+             frame: r.frame || "day", engine: r.engine || null,
              origin: S.tab === "check" ? "check" : "results",
              screen: fromResults ? Object.assign(JSON.parse(JSON.stringify(pbState())), { group: r.group || "long", minMonths }) : null };
   }
@@ -1224,7 +1499,7 @@
       try {
         const res = await api("/api/sim/open", { row: row });
         if (!res.ok) { toast(res.message, true); return; }
-        toast(r.symbol + " נפתחה בסימולטור. אפשר לעקוב אחריה בלשונית סימולטור.");
+        toast(r.symbol + " נפתחה בסימולטור. " + (res.warn || "אפשר לעקוב אחריה בלשונית סימולטור."));
       } catch (e) { toast("הפתיחה בסימולטור נכשלה: " + e.message, true); }
       finally { btn.disabled = false; }
     });
@@ -1236,12 +1511,12 @@
   }
   // ------------------------------------------------ step-by-step broker instructions (2.34)
   // The orders the simulator carries out, written as what to type in a broker, with this trade's own numbers.
-  function addTradingDays(iso, n) {
+  function addTradingDays(iso, n, market) {
     if (!iso) return null;
     const p = String(iso).slice(0, 10).split("-").map(Number);
     const d = new Date(Date.UTC(p[0], p[1] - 1, p[2]));
     let k = 0;
-    while (k < n) { d.setUTCDate(d.getUTCDate() + 1); const w = d.getUTCDay(); if (w !== 0 && w !== 6) k++; }
+    while (k < n) { d.setUTCDate(d.getUTCDate() + 1); const w = d.getUTCDay(); if (w !== 0 && w !== 6 && !closedOn(d, market)) k++; }
     return d.toISOString().slice(0, 10);
   }
   function brokerNumber(v, market, how) {
@@ -1263,17 +1538,19 @@
   // an order ticket in the order of TradingView's own form, every number ready to copy. The user's broker is
   // Interactive Israel, connected to TradingView: what he approves there is a real order, so nothing is sent from
   // here. The numbers are the broker guide's (brokerGuide): the same rounding, validity and share count.
-  async function copyPlain(text, button) {
+  async function toClipboard(text) {
+    try { await navigator.clipboard.writeText(text); return true; } catch (e) { /* not allowed here: the old way */ }
     let ok = false;
-    try { await navigator.clipboard.writeText(text); ok = true; } catch (e) { ok = false; }
-    if (!ok) {
-      const ta = h("textarea", { readonly: true, style: "position:fixed;top:-1000px;opacity:0" });
-      ta.value = text;
-      document.body.append(ta);
-      ta.select();
-      try { ok = document.execCommand("copy"); } catch (e) { ok = false; }
-      ta.remove();
-    }
+    const ta = h("textarea", { readonly: true, style: "position:fixed;top:-1000px;opacity:0" });
+    ta.value = text;
+    document.body.append(ta);
+    ta.select();
+    try { ok = document.execCommand("copy"); } catch (e) { ok = false; }
+    ta.remove();
+    return ok;
+  }
+  async function copyPlain(text, button) {
+    const ok = await toClipboard(text);
     if (button) {
       const old = button.textContent;
       button.textContent = ok ? "הועתק ✓" : "לא הועתק";
@@ -1296,7 +1573,7 @@
     const st = S.state.settings || {}, rk = st.risk || {};
     // a report: soon, or before the trade's time limit
     if (t.earnings) {
-      const d = daysUntil(t.earnings), lastDay = addTradingDays(t.signal_date, t.max_days || 30);
+      const d = daysUntil(t.earnings), lastDay = addTradingDays(t.signal_date, t.max_days || 30, t.market);
       if (d !== null && d >= 0 && d <= earningsWarnDays()) line(false, "דוח בעוד " + d + " ימים (" + fmtDate(t.earnings) + "). דוח יכול להזיז את המניה הרבה מעבר לסטופ.");
       else if (d !== null && d >= 0 && lastDay && t.earnings <= lastDay) line(false, "דוח ב-" + fmtDate(t.earnings) + ", לפני סוף זמן העסקה.");
       else line(true, "אין דוח קרוב בזמן העסקה.");
@@ -1336,7 +1613,7 @@
     if (old) old.remove();
     const ta = t.market === "TA", short = t.side === "short";
     const shown = ta ? t.symbol.replace(/\.TA$/, "") : t.symbol;
-    const lastEntry = addTradingDays(t.signal_date, t.valid_days || 2);
+    const lastEntry = addTradingDays(t.signal_date, t.valid_days || 2, t.market);
     const perShare = Math.abs(t.stop - t.limit) / (ta ? 100 : 1);
     const unit = ta ? " אג׳" : "";
     const close = () => { box.remove(); document.removeEventListener("keydown", onKey); };
@@ -1382,7 +1659,9 @@
         row("סטופ", "Stop loss", stop + unit, stop, "מסמנים Stop loss ומזינים את המחיר."),
         (() => { const c = commissionOf(t.market, t.shares, t.limit);
           return c ? row("עמלה משוערת", "Commission", "$" + fmtNum(c.usd, 2) + " (" + fmtNum(c.pct, 2) + "%)", null, "קנייה ומכירה, לפי העמלה שהגדרת. לא נכנסת לטופס: רק לידיעה.") : null; })(),
-        row("תוקף", "Time in force", lastEntry ? "עד " + fmtDate(lastEntry) : (t.valid_days || 2) + " ימי מסחר", null,
+        (t.valid_days || 2) === 1 ? row("תוקף", "Time in force", lastEntry ? "DAY, רק " + fmtDate(lastEntry) : "DAY", null,
+          "בוחרים DAY. אם הפקודה לא בוצעה ביום הזה, היא מתבטלת ואין עסקה. לא מורידים את המחיר.")
+          : row("תוקף", "Time in force", lastEntry ? "עד " + fmtDate(lastEntry) : (t.valid_days || 2) + " ימי מסחר", null,
           "אם בטופס יש GTD (עד תאריך), בוחרים את התאריך הזה. אם לא: DAY, ושמים את אותה פקודה שוב בבוקר שאחרי, עד התאריך. אם היא לא בוצעה עד אז, מוותרים. לא רודפים אחרי המחיר."),
         checkBox,
         h("p", { class: "tvt-final" }, h("b", { text: "לפני האישור: " }),
@@ -1402,13 +1681,13 @@
     const ta = t.market === "TA", short = t.side === "short";
     const P = (v, how) => num(brokerPrice(v, t.market, how));
     const D = (iso) => num(fmtDate(iso)) ;
-    const day1 = addTradingDays(t.signal_date, 1), lastEntry = addTradingDays(t.signal_date, t.valid_days || 2);
-    const exitDay = t.fill_date ? addTradingDays(t.fill_date, (t.max_days || 30) - 1) : null;
+    const day1 = addTradingDays(t.signal_date, 1, t.market), lastEntry = addTradingDays(t.signal_date, t.valid_days || 2, t.market);
+    const exitDay = t.fill_date ? addTradingDays(t.fill_date, (t.max_days || 30) - 1, t.market) : null;
     const done = ["target", "stop", "expired", "closed", "ma"].includes(t.status);
     const head = t.status === "unfilled"
       ? "בסימולטור פקודת הכניסה לא בוצעה" + (t.note ? " (" + t.note + ")" : "") + ". גם בברוקר היא לא הייתה מתבצעת, ולכן אין כאן עסקה לשכפל. הצעדים למטה הם רק דוגמה לעסקה הבאה."
       : done ? "העסקה הזו הסתיימה ב-" + fmtDate(t.exit_date) + ". אי אפשר להיכנס אליה עכשיו: המחיר כבר זז, אז אותן פקודות היום לא ייתנו אותה תוצאה. מה שמשכפלים הוא השיטה: בכל מניה חדשה עם תוכנית עסקה, פותחים אותה בסימולטור ומבצעים בברוקר את אותן פקודות, באותו יום. כך נראו הפקודות בעסקה הזו:"
-      : t.status === "open" ? "הסימולטור כבר קנה ב-" + fmtDate(t.fill_date) + " ב-" + brokerPrice(t.fill_price, t.market) + ". אם לא קנית אז, אל תקנה עכשיו: המחיר כבר שונה, ולכן גם הסיכון והיעד. אם קנית באותו יום, דלג לצעד 4."
+      : t.status === "open" ? "הסימולטור כבר " + (short ? "מכר בחסר" : "קנה") + " ב-" + fmtDate(t.fill_date) + " ב-" + brokerPrice(t.fill_price, t.market) + ". אם לא נכנסת אז, אל תיכנס עכשיו: המחיר כבר שונה, ולכן גם הסיכון והיעד. אם נכנסת באותו יום, דלג לצעד 4."
       : t.status === "waiting" ? "פקודת הכניסה עדיין בתוקף עד " + fmtDate(lastEntry) + ". אם תבצע עכשיו את הצעדים האלה, תהיה בדיוק באותה עסקה כמו הסימולטור."
       : "כדי שהתוצאה תהיה כמו בסימולטור, מבצעים בברוקר בדיוק את הפקודות האלו, ביום המסחר שאחרי האיתות.";
     const kv = (rows) => h("table", { class: "bg-kv" }, h("tbody", {}, ...rows.filter(Boolean).map(([k, v]) => h("tr", {}, h("th", { text: k }), h("td", {}, v)))));
@@ -1432,8 +1711,10 @@
             num(fmtNum(Math.floor((ta ? 500 : 100) / (perShare || 1)), 0)), " מניות. כדי שהכמות תחושב לבד, הזן את גודל החשבון בהגדרות, בכרטיס \"החשבון שלי\".")));
     steps.push(step(3, "פקודת הכניסה",
       kv([["פעולה", buy], ["סוג פקודה", "Limit (לימיט)"], ["מחיר", P(t.limit, short ? "up" : "down")], t.shares ? ["כמות", qty()] : null,
-          ["תוקף", past ? h("span", {}, "GTD ל-" + (t.valid_days || 2) + " ימי מסחר", ...was(lastEntry)) : h("span", {}, "GTD עד ", D(lastEntry), " (כולל)")]]),
-      h("p", { class: "muted small", text: "אם אין בברוקר GTD: תוקף DAY, ולשים את אותה פקודה שוב כל בוקר" + (past ? ", " + (t.valid_days || 2) + " ימי מסחר" : " עד " + fmtDate(lastEntry)) + ". אם עד אז היא לא בוצעה, מוותרים. לא רודפים אחרי המחיר." })));
+          ["תוקף", (t.valid_days || 2) === 1 ? h("span", {}, "DAY, ליום אחד בלבד", ...was(lastEntry))
+            : past ? h("span", {}, "GTD ל-" + (t.valid_days || 2) + " ימי מסחר", ...was(lastEntry)) : h("span", {}, "GTD עד ", D(lastEntry), " (כולל)")]]),
+      (t.valid_days || 2) === 1 ? h("p", { class: "muted small", text: (t.over_pct ? "המחיר גבוה ב-" + fmtNum(t.over_pct, 1) + "% מהסגירה בכוונה: מוכרים רק אם המניה עולה עוד. " : "") + "אם המחיר לא מגיע לשם ביום הזה, הפקודה מתבטלת ואין עסקה. לא מורידים את המחיר, ולא שמים אותה שוב למחרת." })
+      : h("p", { class: "muted small", text: "אם אין בברוקר GTD: תוקף DAY, ולשים את אותה פקודה שוב כל בוקר" + (past ? ", " + (t.valid_days || 2) + " ימי מסחר" : " עד " + fmtDate(lastEntry)) + ". אם עד אז היא לא בוצעה, מוותרים. לא רודפים אחרי המחיר." })));
     if (t.exit_ma) {                // 2.70: the exit by the 5-day average: a stop alone, and a market order the evening it closes past the average
       steps.push(step(4, "סטופ, בלי יעד",
         kv([["סטופ (Stop Loss)", h("span", {}, out + ", Stop, ", P(t.stop), ", תוקף GTC")]]),
@@ -1503,7 +1784,7 @@
       if (res.pb_rows) {
         // 2.79: the same engines as the scan (correction and return, breakout, bounce, retest; long and short), each with its own plan,
         // so the button "open in the simulator" opens the trade the scan would have shown (before: the old breakout plan only)
-        const order = (r) => (r.group === "long" ? 0 : r.group === "short" ? 1 : 2) * 10 + ENGINE_ORDER.indexOf(engineOf(r));
+        const order = (r) => (r.group === "long" ? 0 : r.group === "short" ? 1 : 2) * 10 + engineRank(engineOf(r), r.group);
         const rows = res.pb_rows.slice().sort((a, b) => order(a) - order(b));
         const box = h("div", { class: "card" }, h("h2", { text: "מה המנועים מצאו במניה היום" }));
         if (!rows.length) box.append(h("p", { class: "muted", text: "אף מנוע לא מצא היום עסקה או דשדוש במניה הזו." }));
@@ -1514,7 +1795,7 @@
           const fails = (r.pb || {}).rules_failed || [];
           const state = !r.plan ? "בלי תוכנית עסקה" : fails.length ? "נחסם: " + fails.join(", ") : "יש תוכנית עסקה";
           box.append(h("details", { class: "more", open: i === 0 && !!r.plan },
-            h("summary", {}, h("b", { text: title }), " ", overallBadge(r) || "", " ", r.hot ? h("span", { class: "chip hotchip", text: "🔥 עסקה חמה" }) : "", " ", h("span", { class: "muted small", text: state })),
+            h("summary", {}, h("b", { text: title }), " ", overallBadge(r) || "", " ", r.hot ? h("span", { class: "chip hotchip", text: "🔥 עסקה חמה" }) : "", " ", mktTag(r) || "", " ", h("span", { class: "muted small", text: state })),
             pbDetail(r)));
         });
         parts.push(box);
@@ -2021,7 +2302,7 @@
   const IMPROVE_CAUSE = { stop_tight: "הסטופ היה קרוב מדי", target_far: "היעד היה רחוק מדי", near_line: "הכניסה הייתה צמודה לקו", idea: "הרעיון עצמו לא עבד" };
   function openEngineSetting(side, engine) {
     S.engSide = side === "short" ? "short" : "long";
-    S.engTab = ENGINE_ORDER.includes(engine) ? engine : "pullback";
+    S.engTab = enginesOf(S.engSide).includes(engine) ? engine : "pullback";
     S.side = S.engSide;
     showTab("filters");
   }
@@ -2102,7 +2383,7 @@
         nr.won ? [", מול ", num(nr.won_near + " מתוך " + nr.won), " שהרוויחו"] : "", ". ",
         h("span", { class: "muted", text: "(לונג קרוב להתנגדות, שורט קרוב לתמיכה)" })));
       const fo = a.follow || {};
-      const pick = h("select", { "data-help": "sim-follow", "data-say": "כמה ימי מסחר להמשיך לעקוב אחרי עסקה שנכשלה, אחרי שנסגרה. עכשיו: " + fdays + ". 5 = שבוע, 7 = שבוע וחצי, 10 = שבועיים. מעקב ארוך יותר נותן לרעיון יותר זמן להוכיח את עצמו, אבל הציון מגיע מאוחר יותר. הבחירה נשמרת במכשיר הזה.", onchange: (e) => { localStorage.setItem("yt_follow_days", e.target.value); api("/api/improve/options", { days: e.target.value }).catch(() => {}); card.replaceWith(missedCard()); } },
+      const pick = h("select", { "aria-label": "כמה ימי מסחר לעקוב אחרי עסקה שנכשלה", "data-help": "sim-follow", "data-say": "כמה ימי מסחר להמשיך לעקוב אחרי עסקה שנכשלה, אחרי שנסגרה. עכשיו: " + fdays + ". 5 = שבוע, 7 = שבוע וחצי, 10 = שבועיים. מעקב ארוך יותר נותן לרעיון יותר זמן להוכיח את עצמו, אבל הציון מגיע מאוחר יותר. הבחירה נשמרת במכשיר הזה.", onchange: (e) => { localStorage.setItem("yt_follow_days", e.target.value); api("/api/improve/options", { days: e.target.value }).catch(() => {}); card.replaceWith(missedCard()); } },
         ...FOLLOW_OPTS.map(([v, t]) => h("option", { value: String(v), text: t, selected: v === fdays })));
       head.push(h("h3", { text: "📅 מעקב אחרי עסקאות שנכשלו", "data-help": "sim-follow" }),
         h("p", { class: "small" }, "כל עסקה שנכשלה ממשיכה במעקב ", pick, " אחרי שנסגרה. בסוף המעקב היא מקבלת ציון לרעיון (0 עד 100), ונבדק מה היה קורה עם סטופ קרוב או רחוק ועם יעד קרוב או רחוק."),
@@ -2130,13 +2411,19 @@
           (it.follow ? " למטה: המעקב שלה אחרי הסגירה והציון לרעיון." : "");
         const what = it.status === "unfilled" ? "לא התמלאה" : it.status === "stop" ? "נעצרה בסטופ" : "נסגרה בהפסד";
         const row = (label, ...body) => h("div", { class: "mb-row" }, h("div", { class: "mb-label", text: label }), h("div", { class: "mb-val" }, ...body));
-        return h("div", { class: "missbox " + (sh ? "short " : "long ") + (it.verdict || ""), "data-help": "sim-missed", "data-say": say },
+        // 2.111, user 2026-12-21: folded by default - one line with what matters, a tap opens the rest
+        const mkey = (it.id || it.symbol) + ":" + it.signal_date + ":" + (it.side || "long");
+        const mopen = S.missOpen.has(mkey);
+        const head = h("button", { type: "button", class: "mb-toggle", "aria-expanded": mopen ? "true" : "false" },
           h("div", { class: "mb-head" },
             h("b", { class: "num tick", dir: "ltr", text: shownSymbol(it) }),
             h("span", { class: "sidebadge " + (sh ? "short" : "long"), text: sh ? "שורט ↓" : "לונג ↑" }),
-            h("span", { class: "mb-verdict " + (it.verdict || ""), text: MISSED_WORD[it.verdict] || what })),
+            h("span", { class: "mb-verdict " + (it.verdict || ""), text: MISSED_WORD[it.verdict] || what }),
+            h("span", { class: "sim-chev", "aria-hidden": "true", text: "⌄" })),
           h("div", { class: "mb-sub muted small" }, "איתות ", num(fmtDate(it.signal_date)), " · " + what,
-            it.result_r === null || it.result_r === undefined || it.status === "unfilled" ? "" : [" · ", num(rSigned(it.result_r))]),
+            it.result_r === null || it.result_r === undefined || it.status === "unfilled" ? "" : [" · ", num(rSigned(it.result_r))],
+            it.follow && it.follow.done && typeof it.follow.score === "number" ? [" · ציון לרעיון ", num(it.follow.score + "/100")] : ""));
+        const rest = h("div", { class: "mb-rest", hidden: !mopen },
           row("מה קרה", it.text || ""),
           it.near_line ? row("ביום האיתות", h("span", { class: "tag near-chip", text: it.near_line.word + " " + fmtNum(it.near_line.gap_pct, 1) + "%" }),
             " ", h("span", { class: "muted", text: "עם כלל הקו היא הייתה מסומנת בציון נמוך, או יורדת מהרשימה, לפי מה שבחרת." })) : null,
@@ -2146,6 +2433,15 @@
             x.status === "target" ? h("b", { class: "up", text: "הגיע ליעד" }) : x.status === "stop" ? "נעצר גם הוא" : x.status === "open" ? "עדיין פתוחה" : "נגמר הזמן",
             x.result_r === null || x.result_r === undefined ? "" : [" (", num(rSigned(x.result_r)), ")"])))),
           it.follow ? row("מעקב אחרי הסגירה", followBlock(it.follow)) : null);
+        head.addEventListener("click", () => {
+          rest.hidden = !rest.hidden;
+          head.setAttribute("aria-expanded", String(!rest.hidden));
+          box.classList.toggle("on", !rest.hidden);
+          if (rest.hidden) S.missOpen.delete(mkey); else S.missOpen.add(mkey);
+        });
+        const box = h("div", { class: "missbox " + (sh ? "short " : "long ") + (it.verdict || "") + (mopen ? " on" : ""), "data-help": "sim-missed", "data-say": say,
+          "data-stock": stockKey(it) }, head, rest);
+        return box;
       };
       // one summary per group: how many, why they failed, the average result and the idea's average score
       const sumOf = (xs) => {
@@ -2167,20 +2463,21 @@
         const xs = a.items.filter((x) => (x.side === "short" ? "short" : "long") === side);
         if (!xs.length) continue;
         const engs = [...new Set(xs.map((x) => x.engine || "pullback"))];
-        const part = h("section", { class: "mb-side " + side },
+        const part = h("section", { class: "mb-side " + side, "data-stock-group": "1" },
           h("h3", { class: "mb-side-title" }, h("span", { class: "sidebadge " + side, text: side === "short" ? "שורט ↓" : "לונג ↑" }),
             " " + (side === "short" ? "עסקאות שורט שנכשלו" : "עסקאות לונג שנכשלו")),
           sumOf(xs));
         for (const e of engs) {
           const ys = xs.filter((x) => (x.engine || "pullback") === e);
-          part.append(h("div", { class: "mb-eng" },
+          part.append(h("div", { class: "mb-eng", "data-stock-group": "1" },
             h("h4", { class: "mb-eng-title" }, "אסטרטגיה: " + (((ENGINE_NAME[side] || {})[e]) || e), h("span", { class: "muted small" }, " · ", num(String(ys.length)), ys.length === 1 ? " עסקה" : " עסקאות")),
             engs.length > 1 && ys.length > 1 ? sumOf(ys) : null,
             ...ys.map(box)));
         }
         rows.push(part);
       }
-      card.replaceChildren(h("div", { class: "mb-total" }, ...head.filter(Boolean)), ...rows);
+      const list = h("div", {}, ...rows);
+      card.replaceChildren(h("div", { class: "mb-total" }, ...head.filter(Boolean)), a.items.length > 1 ? stockSearch("missed", list, "חיפוש מניה בפספוסים") : null, list);
     })();
     return card;
   }
@@ -2197,8 +2494,15 @@
         a.n < 30 ? h("div", { class: "banner" }, h("span", { text: "עם " + a.n + " עסקאות ההבדלים כאן הם רמז בלבד: מספיק שבוע אחד רע בשוק כדי לשנות אותם. ההשוואה האמינה היא \"בדיקת עבר\", על מאות עסקאות." })) : null,
         a.known < a.n ? h("p", { class: "muted small", text: "ל-" + (a.n - a.known) + " עסקאות ישנות לא נמצאו נתוני יום האיתות (הסריקה שלהן כבר לא שמורה). מעסקאות חדשות הם נשמרים עם העסקה." }) : null];
       for (const d of a.dims) {
-        parts.push(helpOn(h("h3", { text: d.label }), "sim-dim"), ...d.groups.map((g) => helpOn(statList([{ label: g.value, n: g.n, win: g.win, avg_r: g.avg_r }]), "sim-dim",
-          d.label + ": " + g.value + ". " + sayStats(g, "העסקאות שלך מהסוג הזה") + (g.n < 10 ? " עם כל כך מעט עסקאות זה רמז בלבד." : ""))));
+        // 2.111, user 2026-12-21: folded by default; the title line says what is inside and which did best
+        const best = d.groups.filter((g) => g.n >= 3 && g.avg_r !== null && g.avg_r !== undefined).sort((x, y) => y.avg_r - x.avg_r)[0];
+        const det = h("details", { class: "mine-dim", open: S.mineOpen.has(d.label) },
+          helpOn(h("summary", {}, h("b", { text: d.label }), h("span", { class: "muted small" }, " · " + d.groups.length + " קבוצות",
+            best ? [" · הכי טוב: " + best.value + " ", num(rSigned(best.avg_r))] : "")), "sim-dim"),
+          ...d.groups.map((g) => helpOn(statList([{ label: g.value, n: g.n, win: g.win, avg_r: g.avg_r }]), "sim-dim",
+            d.label + ": " + g.value + ". " + sayStats(g, "העסקאות שלך מהסוג הזה") + (g.n < 10 ? " עם כל כך מעט עסקאות זה רמז בלבד." : ""))));
+        det.addEventListener("toggle", () => { if (det.open) S.mineOpen.add(d.label); else S.mineOpen.delete(d.label); });
+        parts.push(det);
       }
       parts.push(h("div", { class: "actions" }, exp));
       card.replaceChildren(...parts.filter(Boolean));
@@ -2271,8 +2575,8 @@
       const R0 = st.report;
       const R = R0 && (short ? R0.short : R0);
       const runParts = [
-        h("p", { class: "hint", text: (short ? "כל יום מסחר בשנים שנבחרו נקרא בדיוק כמו בסריקה, בתמונה ההפוכה: מגמה חודשית יורדת, תיקון למעלה, נר אדום חזק, נזילות. מכירה בחסר בלימיט, סטופ מעל שיא העלייה ויעד מתחת. סיגנלי הלונג נבדקים באותה ריצה, והתוצאות של כל צד נפרדות. "
-          : "כל יום מסחר בשנים שנבחרו נקרא בדיוק כמו בסריקה: מגמה חודשית עולה, תיקון של עד 10%, נר חזרה, נזילות. באותה ריצה נבדקים גם כל סיגנלי השורט, והתוצאות של כל צד נפרדות. ") + "כל סיגנל מבוצע עם אותן פקודות של הסימולטור (לימיט, סטופ, יעד, זמן) ואחרי עמלות. אחר כך אותם סיגנלים נמדדים שוב עם שינוי אחד בכל פעם. זה לוקח כמה דקות ומוריד מחירים של שנים: עדיף על Wi-Fi. בטלפון אפשר לעבור לאפליקציה אחרת בזמן הבדיקה: היא ממשיכה ברקע, ובסוף מגיעה התראה. יותר שנים ויותר מניות = תוצאה אמינה יותר, אבל בדיקה ארוכה יותר (10 שנים על 1,000 מניות יכול לקחת חצי שעה ויותר)." }),
+        h("p", { class: "hint", text: (scanWeek() ? "הבדיקה קוראת את הגרף השבועי, כמו הסריקה: בכל יום מסחר השבוע נקרא כמו שעמד באותו ערב, וכל איתות נספר פעם אחת בשבוע שלו. " : "") + (short ? "כל יום מסחר בשנים שנבחרו נקרא בדיוק כמו בסריקה, בתמונה ההפוכה: מגמה " + (scanWeek() ? "שבועית" : "חודשית") + " יורדת, תיקון למעלה בכל גובה, נר אדום חזק, נזילות. מכירה בחסר בלימיט, סטופ מעל שיא העלייה ויעד מתחת. סיגנלי הלונג נבדקים באותה ריצה, והתוצאות של כל צד נפרדות. "
+          : "כל יום מסחר בשנים שנבחרו נקרא בדיוק כמו בסריקה: מגמה " + (scanWeek() ? "שבועית" : "חודשית") + " עולה, תיקון בכל עומק, נר חזרה, נזילות. באותה ריצה נבדקים גם כל סיגנלי השורט, והתוצאות של כל צד נפרדות. ") + "כל סיגנל מבוצע עם אותן פקודות של הסימולטור (לימיט, סטופ, יעד, זמן) ואחרי עמלות. אחר כך אותם סיגנלים נמדדים שוב עם שינוי אחד בכל פעם. זה לוקח כמה דקות ומוריד מחירים של שנים: עדיף על Wi-Fi. בטלפון אפשר לעבור לאפליקציה אחרת בזמן הבדיקה: היא ממשיכה ברקע, ובסוף מגיעה התראה. יותר שנים ויותר מניות = תוצאה אמינה יותר, אבל בדיקה ארוכה יותר (10 שנים על 1,000 מניות יכול לקחת חצי שעה ויותר)." }),
         groupPick(st.groups || []), sectorPicker(f),
         h("div", { class: "actions" }, h("label", { class: "small" }, "שנים ", sel([[1, "1"], [2, "2"], [3, "3"], [5, "5"], [7, "7"], [10, "10"]], f.years, (v) => { f.years = +v; })),
           h("label", { class: "small" }, "מניות ", sel([[100, "100"], [300, "300"], [600, "600"], [1000, "1,000"], [3000, "כולן"]], f.max_symbols, (v) => { f.max_symbols = +v; recount(); })), go,
@@ -2308,7 +2612,9 @@
   const LIGHT = { green: "🟢", yellow: "🟡", red: "🔴", none: "⚪" };
   // numbers like +0.62R or 83 kept left-to-right inside a Hebrew sentence
   // a date (07/12/2026) stays one piece, or its parts would be laid out right to left
-  const richText = (t) => String(t || "").split(/(\d{1,2}\/\d{1,2}\/\d{2,4}|[+\u2212-]?\d[\d,]*(?:\.\d+)?R?%?)/).map((p, i) => i % 2 ? num(p) : p);
+  // 2.126: "+0.31 R" is one piece, and the hyphen of a Hebrew word ("ב-44") is not a minus
+  // 2.128: and "S&P 500" is one piece (cut in two it read "500 S&P")
+  const richText = (t) => String(t || "").split(/(S&P \d+|\d{1,2}\/\d{1,2}\/\d{2,4}|(?:[+\u2212]|(?<![\u05d0-\u05ea\d])-)?\d[\d,]*(?:\.\d+)?(?: ?R(?![A-Za-z]))?%?)/).map((p, i) => i % 2 ? num(p) : p);
   function forwardStrip() {
     const box = h("div", { class: "card fwdstrip" }, h("span", { class: "muted small", text: "מעקב קדימה..." }));
     api("/api/forward").then((b) => {
@@ -2511,7 +2817,7 @@
         if (fin.status !== "holds" && fit.status !== "fits" && !confirm("הנוסחה הזו לא החזיקה עד הסוף בשנים החדשות, ולא נמצא לה היקף שמתאים במיוחד. לפתוח לה סימולטור בכל זאת? הנוסחה תישמר ותופעל בסריקה.")) return false;
         const res = await api("/api/books/finalist", { id: fin.id, book: spec });
         if (!res.ok) { toast(res.message, true); return false; }
-        toast("הסימולטור נוצר" + (res.note ? ", ו" + res.note : ".") + " הוא נמצא בלשונית הסימולטור, ויפתח לבד את האיתותים של הנוסחה מהסריקה הבאה.");
+        toast("הסימולטור נוצר" + (res.note ? ", ו" + res.note : ".") + " הוא נמצא בלשונית הסימולטור" + (res.wait ? ". " + res.wait : ", ויפתח לבד את האיתותים של הנוסחה מהסריקה הבאה."));
         S.dsCat = null; S.simBook = res.book.id; holder.replaceChildren(); redraw(); return true;
       }, () => holder.replaceChildren(), (fin.side === "short" ? "שורט: " : "לונג: ") + fin.labels.join(" + ") + " · " + fin.exit_label));
     });
@@ -2542,7 +2848,7 @@
         ev.target.disabled = true;
         const res = await api("/api/formulas/save", { id: fin.id });
         if (!res.ok) { toast(res.message, true); ev.target.disabled = false; return; }
-        toast("הנוסחה נשמרה. אפשר להפעיל אותה בסריקה ברשימה שלמעלה.");
+        toast("הנוסחה נשמרה. אפשר להפעיל אותה בסריקה ברשימה שלמעלה." + (weeklyScan() ? " היא קוראת גרף יומי, ולכן תמתין כל עוד הסריקה שבועית." : ""));
         S.dsCat = null; redraw();
       } });
     const [bookBtn, bookHolder] = dsBookButton(fin, redraw);
@@ -2551,8 +2857,11 @@
       conds, tbl, halves, dsFit(fin), more, h("div", { class: "actions" }, btn, bookBtn), bookHolder), "ds-fin",
       "נוסחה: " + fin.labels.join(" + ") + ". " + fin.exit_label + ". " + word + ". בשנים החדשות: " + (nw.n || 0) + " עסקאות, " + dsPct(nw.excess) + " מעל הממוצע, " + dsPct(nw.avg) + " לעסקה אחרי עלויות, z " + (nw.z === undefined || nw.z === null ? "–" : nw.z) + ".");
   }
+  // 2.128, user 2026-12-24: only stocks of the weekly chart
+  const FM_WAIT = "הנוסחאות קוראות את הגרף היומי, והסריקה קוראת עכשיו רק את הגרף השבועי. לכן הן ממתינות: הן שמורות ולא נבדקות, ויחזרו לבד אם תעביר את הסריקה לגרף היומי (בלשונית מסננים).";
   function savedFormulas(list, redraw) {
     const card = h("div", { class: "dssaved", "data-help": "ds-saved" }, h("h3", { text: "הנוסחאות ששמרת" }),
+      weeklyScan() ? h("div", { class: "banner info", "data-help": "fm-wait" }, h("span", { text: FM_WAIT })) : null,
       h("p", { class: "hint", text: "נוסחה פעילה נבדקת בכל סריקה, ליד האסטרטגיה הרגילה. האיתותים שלה מופיעים בתוצאות בקבוצה \"נוסחאות\", נרשמים בלוח התוצאות לחוד, ואפשר לפתוח אותם בסימולטור באותן פקודות שהמנוע מדד." }));
     for (const fm of list) {
       const [word, cls] = DS_STATUS[fm.status] || ["", ""];
@@ -2561,7 +2870,7 @@
         if (on && fm.status !== "holds" && !confirm("הנוסחה הזו לא החזיקה עד הסוף בבדיקה בשנים החדשות. להפעיל אותה בסריקה בכל זאת?")) { ev.target.checked = false; return; }
         const res = await api("/api/formulas/active", { id: fm.id, on });
         if (!res.ok) { toast(res.message, true); ev.target.checked = !on; return; }
-        toast(on ? "הנוסחה פעילה: היא תיבדק בסריקה הבאה." : "הנוסחה כובתה: היא לא תיבדק בסריקות.");
+        toast(!on ? "הנוסחה כובתה: היא לא תיבדק בסריקות." : weeklyScan() ? "הנוסחה סומנה כפעילה, והיא ממתינה: הסריקה קוראת עכשיו רק את הגרף השבועי." : "הנוסחה פעילה: היא תיבדק בסריקה הבאה.");
         S.dsCat = null;
       } });
       const del = h("button", { type: "button", class: "btn link", text: "מחק", onclick: async () => {
@@ -2665,8 +2974,17 @@
     draw();
     return card;
   }
+  // 2.126: a test that read the other chart says nothing about the scan of now: said at its top, and nothing is applied from it
+  const repWeek = (R) => ((R || {}).frame || "day") === "week";
+  const otherChart = (R) => !!R && repWeek(R) !== scanWeek();
+  // 2.127: so does one from before the correction was limited by the Fibonacci range alone (every correction was held to 10%)
+  const oldLimit = (R) => !!R && R.limit !== "fib";
+  const notNow = (R) => otherChart(R) || oldLimit(R);
+  const otherNote = (R) => (otherChart(R) ? h("div", { class: "banner info" }, h("span", { text: "הדוח הזה קרא את הגרף ה" + (repWeek(R) ? "שבועי" : "יומי") +
+    ", והסריקה קוראת עכשיו את הגרף ה" + (scanWeek() ? "שבועי" : "יומי") + ". הרץ אותו שוב כדי לקבל מספרים שמתאימים לסריקה. עד אז אי אפשר להחיל ממנו שינויים." }))
+    : oldLimit(R) ? h("div", { class: "banner info" }, h("span", { text: "הדוח הזה נעשה כשכל תיקון הוגבל ל-10%. מגרסה 2.127 הגבול הוא לפי פיבונאצ'י בלבד, ולכן המספרים כאן כבר לא מתארים את הסריקה. הרץ אותו שוב. עד אז אי אפשר להחיל ממנו שינויים." })) : null);
   function finderReport(R) {
-    const out = [];
+    const out = [otherNote(R)].filter(Boolean);
     const rich = (t) => t.split(/([+−-]?\d+(?:\.\d+)?R|\d[\d,]*(?:\.\d+)?%?)/).map((p, i) => i % 2 ? num(p) : p);
     if (R.verdict) out.push(helpOn(h("div", { class: "verdict " + (R.verdict.tone || "neutral") }, h("b", { class: "verdict-head", text: "בשורה התחתונה" }),
       ...R.verdict.lines.map((t) => h("p", {}, ...rich(t)))), "finder-verdict", R.verdict.lines.join(" ")));
@@ -2690,12 +3008,12 @@
       const [cls, word] = TWICE[x.twice] || ["muted", ""];
       const line = (t, st) => h("div", { class: "fd-line" }, h("span", { class: "muted", text: t }), " ", h("b", { class: (st.avg_r > 0 ? "up" : "neg") + " num", text: rSigned(st.avg_r) }),
         " · ", num(String(st.n || 0)), " עסקאות", st.n ? [" · ", num(st.win + "%"), " ברווח"] : "");
-      const apply = x.twice === "holds" && !x.plain ? (() => {
+      const apply = x.twice === "holds" && !x.plain && !notNow(R) ? (() => {
         const holder = h("div", { class: "applybox" });
         const ids = x.filters.concat(x.exit);
         const where = short ? "במסנני השורט" : "במסננים";
         const btn = h("button", { type: "button", class: "btn primary small", text: short ? "הכנס את השילוב למסנני השורט" : "הכנס את השילוב למסננים", onclick: () => holder.replaceChildren(
-          h("p", { class: "small", text: where + " יופעלו רק: " + (x.filters.length ? x.label + ", " : "") + x.exit_label + ". " + (short ? "מסנני השורט" : "המסננים") + " הנוספים שפעילים עכשיו ייכבו, ובמסך \"מסננים\" אפשר להדליק אותם שוב. להמשיך?" }),
+          h("p", { class: "small", text: where + " יופעלו רק: " + (x.filters.length ? x.label + ", " : "") + x.exit_label + ". " + (short ? "מסנני השורט" : "המסננים") + " הנוספים שפעילים עכשיו ייכבו, ובמסך \"מסננים\" אפשר להדליק אותם שוב. התנאים של האסטרטגיה שלך נשארים, והשילוב נמדד בלעדיהם. להמשיך?" }),
           h("button", { type: "button", class: "btn small primary", text: "כן", onclick: async () => {
             const res = await rulesCall("/api/rules/apply_set", { ids, side: short ? "short" : "long", source: { finder: true, report_at: R.at, years: R.years, stocks: R.stocks, n: x.all.n, avg_r: x.all.avg_r, win: x.all.win, newer_avg_r: x.newer.avg_r, newer_n: x.newer.n } }, short ? "השילוב נכנס למסנני השורט." : "השילוב נכנס למסננים.");
             if (res && S.simToolDraw) S.simToolDraw();
@@ -2710,7 +3028,7 @@
         h("details", { class: "more" }, h("summary", { text: "האמת על המספר" }), truthBox(x.truth, risk)),
         (x.groups || []).length > 1 ? h("details", { class: "more" }, h("summary", { text: "לפי קבוצת מניות" }), statList(x.groups.map((g) => ({ label: g.label, n: g.n, win: g.win, avg_r: g.avg_r,
           extra: g.n < 30 ? h("span", { class: "muted small", text: "מעט מדי כדי לשפוט" }) : null })))) : null,
-        apply), "finder-finalist", "שילוב: " + x.label + ", " + x.exit_label + ". " + sayStats(x.older, "בשנים הישנות, שבהן החיפוש בחר אותו") + " " + sayStats(x.newer, "בשנים האחרונות, שהחיפוש לא ראה") + " " + word + "." + (apply ? " אפשר להכניס אותו למסננים בכפתור." : " אי אפשר להכניס אותו, כי הוא לא עבר את הבדיקה בשנים האחרונות.")));
+        apply), "finder-finalist", "שילוב: " + x.label + ", " + x.exit_label + ". " + sayStats(x.older, "בשנים הישנות, שבהן החיפוש בחר אותו") + " " + sayStats(x.newer, "בשנים האחרונות, שהחיפוש לא ראה") + " " + word + "." + (apply ? " אפשר להכניס אותו למסננים בכפתור." : otherChart(R) ? " אי אפשר להכניס אותו עכשיו: הוא נמצא על הגרף השני." : " אי אפשר להכניס אותו, כי הוא לא עבר את הבדיקה בשנים האחרונות.")));
     }
     return out;
   }
@@ -2746,6 +3064,7 @@
   }
   // "Apply" next to a row of the test: one more tap to confirm, in the page itself.
   function applyButton(id, label, source, R) {
+    if (notNow(R)) return h("span", { class: "muted small", text: otherChart(R) ? "הדוח מהגרף השני: לא להחלה עכשיו." : "הדוח מלפני הגבול לפי פיבונאצ'י: לא להחלה עכשיו." });
     const exit = ["r15", "r20", "wide"].includes(id);
     const where = R.side === "short" ? "במסנני השורט" : "במסננים", to = R.side === "short" ? "למסנני השורט" : "למסננים";
     const holder = h("span", { class: "applybox" });
@@ -2810,7 +3129,7 @@
     const yours = short ? "מסנני השורט שלך" : "המסננים שלך";
     const act = myRules(side).filter((r) => r.active !== false);
     const fresh = "mine" in R;
-    const out = [];
+    const out = [otherNote(R)].filter(Boolean);
     if (R.verdict && (R.verdict.lines || []).length) {
       const rich = (t) => t.split(/([+−-]?\d+(?:\.\d+)?R|\d+%)/).map((p, i) => i % 2 ? num(p) : p);
       out.push(helpOn(h("div", { class: "verdict " + (R.verdict.tone || "neutral") },
@@ -2843,8 +3162,10 @@
         h("div", {}, h("span", { class: "muted small", text: "ברווח" }), h("b", { class: "num", text: st.win + "%" })),
         h("div", {}, h("span", { class: "muted small", text: "עסקאות" }), h("b", { class: "num", text: String(st.n) })))
         : h("p", { class: "muted small", text: "אין מספיק עסקאות." })), topic, say);
-    const plainWhat = short ? "כל איתות שורט שהסריקה מוצאת: מגמה חודשית יורדת, תיקון למעלה, נר אדום היום, מניה נזילה. בלי אף מסנן שלך."
-      : "כל איתות שהסריקה מוצאת: מגמה חודשית עולה, תיקון של עד 10%, נר חזרה היום, מניה נזילה. בלי אף מסנן שלך.";
+    const wk = repWeek(R), now = wk ? "השבוע" : "היום", trend = wk ? "שבועית" : "חודשית";
+    const deep = oldLimit(R) ? "של עד 10%" : "בכל עומק", yoursOff = oldLimit(R) ? "בלי אף מסנן שלך." : "בלי אף מסנן שלך, גם בלי הגבול של פיבונאצ'י.";
+    const plainWhat = short ? "כל איתות שורט שהסריקה מוצאת: מגמה " + trend + " יורדת, תיקון למעלה " + deep + ", נר אדום " + now + ", מניה נזילה. " + yoursOff
+      : "כל איתות שהסריקה מוצאת: מגמה " + trend + " עולה, תיקון " + deep + ", נר חזרה " + now + ", מניה נזילה. " + yoursOff;
     const left = box(short ? "השורט הבסיסי" : "האסטרטגיה הבסיסית", plainWhat + " יציאה: " + exitNow + ".", cur.n ? cur : b, "pb-base",
       (short ? "השורט הבסיסי" : "האסטרטגיה הבסיסית") + " = " + plainWhat + " " + sayStats(cur.n ? cur : b, "בבדיקה הזו"));
     let right, line;
@@ -3030,12 +3351,13 @@
   function bookStrip(books, data) {
     const mainSum = data.summary || {};
     const chip = (id, label, sub, cls) => h("button", { type: "button", class: "bookchip" + ((S.simBook || "") === id ? " on" : "") + (cls ? " " + cls : ""),
+      role: "tab", "aria-selected": (S.simBook || "") === id ? "true" : "false",                 // 2.110: a tab of the strip
       onclick: () => { S.simBook = id; S.bookNew = false; renderSim(undefined, data); } }, h("span", { text: label }), sub ? h("span", { class: "sub num", text: sub }) : null);
     const row = h("div", { class: "bookstrip", role: "tablist" },
       chip("", "הראשי", mainSum.total ? String(mainSum.total) + " עסקאות" : ""),
       ...books.map((b) => chip(b.id, b.name, b.account.return_pct === null || b.account.return_pct === undefined ? "" : fmtSigned(b.account.return_pct, 1), b.active ? "" : "paused")),
       books.length ? chip("*", "השוואה", String(books.length) + " סימולטורים") : null,
-      h("button", { type: "button", class: "bookchip add", text: "+ סימולטור חדש", onclick: () => { S.bookNew = true; renderSim(undefined, data); } }));
+      h("button", { type: "button", class: "bookchip add", role: "tab", "aria-selected": "false", text: "+ סימולטור חדש", onclick: () => { S.bookNew = true; renderSim(undefined, data); } }));
     return helpOn(h("div", { class: "card bookbar" }, h("div", { class: "muted small", text: "סימולטורים" }), row), "books",
       "סימולטורים: הראשי (העסקאות שפתחת בעצמך) ו-" + books.length + " סימולטורים שפותחים לבד את האיתותים שמתאימים להם.");
   }
@@ -3105,7 +3427,7 @@
     const box = h("div", { class: "card bookform" }, h("p", { class: "muted", text: "טוען..." }));
     bookOptions().then((o) => {
       const f = { market: pre.market || "US", groups: (pre.groups || []).slice(), sectors: (pre.sectors || []).slice() };
-      const strat = fixed ? null : h("select", {}, (o.strategies || []).map((x) => h("option", { value: x.id, text: x.label + (x.id.startsWith("formula:") && !x.active ? " (כבויה בסריקה: תופעל)" : x.id.startsWith("eng:") && x.active === false ? " (המנוע כבוי בסריקה)" : ""), selected: x.id === pre.strategy })));
+      const strat = fixed ? null : h("select", {}, (o.strategies || []).map((x) => h("option", { value: x.id, text: x.label + (x.wait ? " (גרף יומי: ממתינה)" : x.id.startsWith("formula:") && !x.active ? " (כבויה בסריקה: תופעל)" : x.id.startsWith("eng:") && x.active === false ? " (המנוע כבוי בסריקה)" : ""), selected: x.id === pre.strategy })));
       const name = h("input", { type: "text", maxlength: 40, value: pre.name || "", placeholder: "לא חובה: ייקרא לפי מה שבחרת" });
       const cap = h("input", { type: "number", min: 100, step: 100, inputmode: "decimal", value: pre.capital || "", style: "width:140px;direction:ltr" });
       const risk = h("input", { type: "number", min: 0.1, max: 10, step: 0.1, inputmode: "decimal", value: pre.risk_pct || o.risk_pct || "", style: "width:90px;direction:ltr" });
@@ -3128,7 +3450,8 @@
         if (!cap.value || !mx.value) { toast("כתוב סכום התחלה ומספר עסקאות פתוחות מרבי.", true); return; }
         const sid = spec.strategy || "";
         const fo = (o.strategies || []).find((x) => x.id === sid);
-        if (fo && sid.startsWith("formula:") && !fo.active && !confirm("הנוסחה כבויה בסריקה. כדי שהסימולטור יקבל עסקאות היא תופעל בסריקה, והאיתותים שלה יופיעו גם בתוצאות ובלוח. להמשיך?")) return;
+        if (fo && fo.wait) { if (!confirm(FM_WAIT + " הסימולטור יחכה יחד איתן. ליצור אותו בכל זאת?")) return; }
+        else if (fo && sid.startsWith("formula:") && !fo.active && !confirm("הנוסחה כבויה בסריקה. כדי שהסימולטור יקבל עסקאות היא תופעל בסריקה, והאיתותים שלה יופיעו גם בתוצאות ובלוח. להמשיך?")) return;
         go.disabled = true;
         const ok = await onSubmit(spec);
         if (!ok) go.disabled = false;
@@ -3145,6 +3468,57 @@
         h("div", { class: "actions" }, go, h("button", { type: "button", class: "btn", text: "ביטול", onclick: onCancel })));
     }).catch((e) => box.replaceChildren(h("div", { class: "banner error" }, h("span", { text: "טעינה נכשלה: " + e.message }))));
     return box;
+  }
+  // 2.120, user 2026-12-22: a warning when many trades of one day go in the same direction or sector (cluster.py). It
+  // only tells: nothing is blocked. bookName: for the view of all the simulators, whose trades these are.
+  function clusterCtl(c) {
+    if (!c) return null;
+    const save = async (part, el) => {
+      el.disabled = true;
+      try {
+        const res = await api("/api/sim/cluster", part);
+        if (!res.ok) throw new Error(res.message || "");
+        toast(res.cluster_cfg.enabled ? "נשמר: אזהרה מ-" + res.cluster_cfg.side + " עסקאות באותו כיוון, או מ-" + res.cluster_cfg.sector + " באותו ענף." : "האזהרה כבויה.");
+        S.clusterOpen = true;
+        renderSim();
+      } catch (e) { toast("השמירה לא הצליחה. " + (e.message || ""), true); el.disabled = false; }
+    };
+    const pick = (key, opts, label) => {
+      const vals = [...new Set([...opts, c[key]])].sort((a, b) => a - b);
+      const s = h("select", { "aria-label": label }, ...vals.map((v) => h("option", { value: String(v), text: String(v), selected: v === c[key] })));
+      s.addEventListener("change", () => save({ [key]: Number(s.value) }, s));
+      return s;
+    };
+    const on = h("input", { type: "checkbox", checked: c.enabled });
+    on.addEventListener("change", () => save({ enabled: on.checked }, on));
+    return h("div", { class: "clusterctl", "data-help": "sim-cluster" },
+      h("label", { class: "chk small" }, on, " הזהר כשהרבה עסקאות מאותו יום הולכות לאותו כיוון או ענף"),
+      c.enabled ? h("div", { class: "small" }, "מ-", pick("side", [3, 5, 6, 8, 10, 12, 15, 20], "כמה עסקאות באותו כיוון"), " עסקאות באותו כיוון, או מ-",
+        pick("sector", [2, 3, 4, 5, 6, 8, 10], "כמה עסקאות באותו ענף"), " באותו ענף") : null);
+  }
+  function clusterBox(list, c, bookName) {
+    if (!list || !list.length) return null;
+    const one = (g) => {
+      const short = g.side === "short", word = short ? "שורט" : "לונג";
+      const title = g.many ? g.n + " עסקאות " + word + " מאותו יום" : g.sectors.map((s) => s.n + " עסקאות " + word + " בענף " + s.label).join(", ");
+      const key = g.book_id + g.day + g.side;
+      const box = h("details", { class: "clusterone", open: !!(S.clusterSeen || {})[key] },
+        h("summary", {}, h("b", { text: title }), " (", num(fmtDate(g.day, true)), ")", bookName ? " · " + bookName(g.book_id) : "",
+          g.now_r !== null ? h("span", { class: "clusternow" }, " · כרגע יחד ", num(rSigned(g.now_r))) : null),
+        g.many ? h("p", { class: "small", text: "עסקאות מאותו יום ובאותו כיוון נוטות להרוויח ולהפסיד ביחד. ב-17 שנה של נתונים, " + g.n + " עסקאות " + word + " כאלה התנהגו כמו " + (g.alike === 1 ? "עסקה אחת" : "כ-" + g.alike + " עסקאות נפרדות") + ", לא כמו " + g.n + "." }) :
+          h("p", { class: "small", text: "מניות מאותו ענף, מאותו יום ובאותו כיוון נוטות לזוז ביחד." }),
+        g.with_stop > 1 ? h("p", { class: "small", text: "אם כולן ייעצרו בסטופ, ההפסד מהכניסה הוא בערך פי " + g.with_stop + " מהסיכון בעסקה אחת." }) : null,
+        g.many && g.sectors.length ? h("p", { class: "small" }, h("b", { text: "ריכוז בענף: " }), g.sectors.map((s) => s.label + " " + s.n + " (" + s.symbols.join(", ") + ")").join(" · ")) : null,
+        h("p", { class: "small" }, h("b", { text: "המניות: " }), h("span", { class: "ltr", text: g.symbols.join(", ") })));
+      box.addEventListener("toggle", () => { (S.clusterSeen = S.clusterSeen || {})[key] = box.open; });
+      return box;
+    };
+    const ctl = h("details", { class: "more", open: !!S.clusterOpen }, h("summary", { class: "small", text: "מתי להזהיר" }), clusterCtl(c));
+    ctl.addEventListener("toggle", () => { S.clusterOpen = ctl.open; });
+    return helpOn(h("section", { class: "banner warn clusterbox", "aria-label": "אזהרה: הרבה עסקאות מאותו יום" },
+      h("div", { class: "clustertitle" }, h("span", { "aria-hidden": "true", text: "⚠ " }), h("b", { text: "ריכוז גבוה: הרבה עסקאות מאותו יום" })),
+      ...list.map(one), h("p", { class: "small", text: "זו אזהרה בלבד. שום עסקה לא נחסמת ולא נסגרת." }), ctl), "sim-cluster",
+      list.map((g) => (g.many ? g.n + " עסקאות " : "") + (g.side === "short" ? "שורט" : "לונג") + " מ-" + fmtDate(g.day, true)).join(", ") + ".");
   }
   async function renderSim(fresh, given) {
     const root = $("#tab-sim");
@@ -3166,7 +3540,7 @@
     const bookNew = S.bookNew ? bookForm({}, async (spec) => {
       const res = await api("/api/books/create", { book: spec });
       if (!res.ok) { toast(res.message, true); return false; }
-      toast("הסימולטור נוצר. הוא יפתח לבד את האיתותים שמתאימים לו, מהסריקה הבאה." + (res.note ? " " + res.note : ""));
+      toast("הסימולטור נוצר. " + (res.wait || "הוא יפתח לבד את האיתותים שמתאימים לו, מהסריקה הבאה.") + (res.note ? " " + res.note : ""));
       S.bookNew = false; S.simBook = res.book.id; renderSim(); return true;
     }, () => { S.bookNew = false; renderSim(); }) : null;
     const nav = simNav();
@@ -3177,7 +3551,8 @@
       return;
     }
     if (S.simBook === "*") {
-      root.replaceChildren(...[nav, strip, bookNew, bookCompare(books)].filter(Boolean));
+      const names = new Map(books.map((b) => [b.id, b.name]));
+      root.replaceChildren(...[nav, strip, bookNew, clusterBox(data.clusters, data.cluster_cfg, (id) => names.get(id) || "הסימולטור הראשי"), bookCompare(books)].filter(Boolean));
       markFields(root);
       return;
     }
@@ -3203,7 +3578,7 @@
     const tile = (label, value, cls, topic, say) => helpOn(h("div", { class: "simtile" + (cls ? " " + cls : "") }, h("span", { class: "simtile-label", text: label }), h("b", { class: "simtile-value" }, value)), topic, say);
     const head = h("div", { class: "card simhead" },
       h("div", { class: "simhead-top" }, helpOn(h("h2", { text: "הסימולטור הראשי" }), "sim-main"),
-        h("span", { class: "muted small", text: (data.at || S.simWhen) ? "מחירים מ-" + String(data.at || S.simWhen).slice(11, 16) + (S.simNext && S.simNext - Date.now() <= 60000 ? " · מתעדכן כל דקה" : "") : "" })),
+        h("span", { class: "muted small", text: (data.at || S.simWhen) ? "מחירים מ-" + String(data.at || S.simWhen).slice(11, 16) + (S.simNext && S.simNext - Date.now() <= 60000 ? " · התוצאות כל דקה, המחיר שבשורות כל כמה שניות" : "") : "" })),
       h("div", { class: "simtiles" },
         tile("ברווח", sm.win_pct === null || sm.win_pct === undefined ? "–" : num(sm.win_pct + "%"), "", "sim-kpi", "ברווח: מתוך העסקאות שנסגרו, אחרי עלויות."),
         tile("ממוצע לעסקה", sm.avg_r === null || sm.avg_r === undefined ? "–" : num(rSigned(sm.avg_r)), sm.avg_r > 0 ? "up" : sm.avg_r < 0 ? "neg" : "", "sim-kpi",
@@ -3213,6 +3588,7 @@
         tile("עסקאות", num(String(sm.total || 0)), "", "sim-kpi", "עסקאות: " + (sm.total || 0) + " בסך הכול: פעילות, שנסגרו ושלא בוצעו.")),
       h("details", { class: "more simhow" }, h("summary", { text: "איך הסימולטור עובד" }),
         h("p", { class: "small", text: "כל עסקה מבצעת בדיוק את הפקודות שהתוכנה המליצה עליהן (קנייה בלימיט, סטופ לוס ויעד) על המחירים האמיתיים מיום האיתות והלאה. המחירים מתעדכנים בכל פתיחה, בכל סריקה ובכפתור, ובזמן מסחר כל דקה כל עוד המסך פתוח." }),
+        clusterCtl(data.cluster_cfg),
         sm.costs ? h("p", { class: "small muted" }, "התוצאות אחרי עלויות: ", num(sm.costs.US + "%"), " לעסקה בארה״ב ו-", num(sm.costs.TA + "%"), " בת״א. אפשר לשנות בהגדרות.") : null),
       h("div", { class: "actions" }, refresh,
         h("button", { class: "btn", text: "עסקה ידנית חדשה", onclick: () => { S.simManual = !S.simManual; renderSim(); } })),
@@ -3251,12 +3627,16 @@
     const group = (key, title, cls, arr, note) => {
       if (!arr.length) return null;
       const tot = sumR(arr);
+      const lst = h("div", { class: "sim-list" });
       const box = h("details", { class: "card sim-group " + cls, id: "simgrp-" + key, open: !!S.simFold[key] || !!q },
         h("summary", { "data-help": "sim-groups", "data-say": title + ": " + arr.length + " עסקאות" + (tot !== null ? ", יחד " + rSigned(Math.round(tot * 100) / 100) + "." : ".") }, h("b", { text: title + " (" + arr.length + ")" }),
           tot !== null ? h("span", { class: "muted" }, "  ·  סך הכול ", num(rSigned(Math.round(tot * 100) / 100), tot > 0 ? "up" : tot < 0 ? "neg" : "")) : null),
         note ? h("p", { class: "muted small", text: note }) : null,
-        h("div", { class: "sim-list" }, arr.map(simCard)));
-      box.addEventListener("toggle", () => { if (!q) S.simFold[key] = box.open; });
+        lst);
+      // 2.116: a folded group's trades are built when it opens (finished trades pile up over the months)
+      const fill = () => { if (!lst.childElementCount) lst.append(...arr.map(simCard)); };
+      if (box.open) fill();
+      box.addEventListener("toggle", () => { if (box.open) fill(); if (!q) S.simFold[key] = box.open; });
       return box;
     };
     const closedHead = h("h2", { class: "sim-closed-title", id: "simgrp-closed", text: "עסקאות שנסגרו (" + done.length + ")" });
@@ -3282,7 +3662,8 @@
     const T = selTools("sim", items.map((it) => it.id), { verb: "מחק את המסומנות",
       ask: (n) => many(n, "למחוק את העסקה המדומה המסומנת?", "למחוק N עסקאות מדומות?") + " אי אפשר לבטל את זה.",
       run: (ids) => api("/api/sim/delete", { ids }), done: (n) => many(n, "העסקה נמחקה.", "נמחקו N עסקאות."), after: () => renderSim() });
-    root.replaceChildren(...[nav, strip, bookNew, top, search, found, jump, form,
+    const warnBox = q ? null : clusterBox((data.clusters || []).filter((g) => (g.book_id || "") === (S.simBook || "")), data.cluster_cfg);
+    root.replaceChildren(...[nav, strip, bookNew, top, search, found, jump, form, warnBox,
       helpOn(h("h2", { class: "sim-closed-title", id: "simgrp-live", text: "עסקאות פעילות (" + active.length + ")" }), "sim-groups", "עסקאות פעילות: " + active.length + " עסקאות שעוד רצות."),
       h("div", { class: "selhead" }, T.head), list,
       closedHead, closedNote,
@@ -3341,7 +3722,7 @@
       try {
         const res = await api("/api/sim/open", { manual: manual, symbol: sym.value.trim().toUpperCase(), name: r.name || "", start_date: day.value });
         if (!res.ok) { toast(res.message, true); return; }
-        toast(sym.value.toUpperCase() + " נפתחה בסימולטור.");
+        toast(sym.value.toUpperCase() + " נפתחה בסימולטור." + (res.warn ? " " + res.warn : ""));
         if (onDone) onDone();
       } catch (e) { toast("הפתיחה נכשלה: " + e.message, true); }
       finally { go.disabled = false; }
@@ -3407,8 +3788,9 @@
       // 2.98, user 2026-12-17 ("why won't it let me open it in the simulator", ORLY ticked): after an action that
       // does not redraw the list (open in the simulator), the button stayed disabled and the boxes stayed ticked, so
       // the next stocks chosen met a dead button. Now the choice is cleared and the button works again.
-      s.clear();
       go.disabled = false;
+      if (a.keep) return;                                        // 2.125: an action that only shows something (share): the marks stay
+      s.clear();
       boxes().forEach((el) => { el.checked = false; });
       upd();
       if (a.done) toast(a.done(chosen.length, res));
@@ -3436,7 +3818,7 @@
       "מצב: " + (pb.state === "rebound" ? (up ? "חזרה לעלייה" : "חזרה לירידה") : pb.early ? "בתחילת תיקון" : "באמצע תיקון"),
       "גרף חודשי: " + ["green", "closes", "hhhl"].map((k) => names[k] + " " + (mo[k] || 0)).join(", ") + " (חודשים ברצף)",
       "ימי תיקון: " + (pb.down_days || 0) + " · עומק " + fmtNum(pb.depth_pct, 1) + "%",
-      "נר החזרה: " + ((pb.rebound || []).map((k) => PB_REBOUND[g][k]).join(", ") || "–") + (pb.doji ? " · אחרי דוג'י" : ""),
+      "נר החזרה: " + returnText(pb, g) + (pb.doji ? " · אחרי דוג'י" : ""),
       pb.erased_pct !== null && pb.erased_pct !== undefined ? "התיקון מחק " + fmtNum(pb.erased_pct, 0) + "% " + (up ? "מהעלייה" : "מהירידה") : null,
       pb.liquid ? "נזילה" : "לא נזילה לפי הסף",
       pb.near_line ? (up ? "קרובה להתנגדות: " : "קרובה לתמיכה: ") + fmtNum(pb.near_line.gap_pct, 1) + "% מהקו, בלי " + (up ? "פריצה" : "שבירה") : null,
@@ -3453,15 +3835,22 @@
   // Put a combination back: the parts that differ from now, ticked; nothing changes before his tap
   function comboRestore(c, after) {
     const box = h("div", { class: "comborestore" });
-    const parts = (c.can_restore || []).filter((p) => p === "screen" || p === "rules" || p === "scan" || p === "plan");
+    // 2.114, user 2026-12-21: a combination of a long changes only the long's filters, of a short only the short's.
+    // What both sides share is shown apart and never ticked by itself.
+    const parts = (c.can_restore || []).filter((p) => ["screen", "screen_common", "rules", "scan", "plan"].includes(p));
     const diffs = Object.fromEntries((c.diff || []).map((d) => [d.part, d]));
-    const label = { screen: "הסינון במסך", rules: "המסננים שלי (שיפורים)", scan: "הסריקה (רשימות, אסטרטגיה)", plan: "תוכנית העסקה" };
+    const grp = ((c.parts || []).find((x) => x.part === "screen") || { lines: [] }).lines.find((l) => l.startsWith("קבוצה: "));
+    const sideWord = !grp ? "" : grp.includes("שורט") ? "השורט" : grp.includes("לונג") ? "הלונג" : "הדשדוש";
+    const SHARED = ["screen_common", "scan", "plan"];
+    const label = { screen: "הסינון במסך" + (sideWord ? " של " + sideWord : ""), screen_common: "הסינון המשותף במסך (נזילות, שווי שוק, חדשות)",
+      rules: "המסננים שלי (שיפורים)" + (sideWord ? " של " + sideWord : ""), scan: "הסריקה (רשימות, אסטרטגיה)", plan: "תוכנית העסקה" };
     const ticks = {};
     const rows = parts.map((p) => {
-      const d = diffs[p];
-      const cb = h("input", { type: "checkbox", checked: !!d });
+      const d = diffs[p], shared = SHARED.includes(p);
+      const cb = h("input", { type: "checkbox", checked: !!d && !shared });
       ticks[p] = cb;
-      return h("div", { class: "comborow" }, h("label", { class: "chk" }, cb, " ", h("b", { text: label[p] }), d ? "" : h("span", { class: "muted small", text: " (כמו עכשיו)" })),
+      return h("div", { class: "comborow" + (shared ? " shared" : "") }, h("label", { class: "chk" }, cb, " ", h("b", { text: label[p] }), d ? "" : h("span", { class: "muted small", text: " (כמו עכשיו)" }),
+          shared ? h("span", { class: "sharedtag", text: "משותף ללונג ולשורט: ישנה את שניהם" }) : null),
         d ? h("div", { class: "small" }, d.then.length ? h("div", {}, h("span", { class: "muted", text: "בצירוף: " }), d.then.join(" · ")) : null,
           d.now.length ? h("div", {}, h("span", { class: "muted", text: "עכשיו: " }), d.now.join(" · ")) : null) : null);
     });
@@ -3560,7 +3949,7 @@
     const legacyBox = (lg) => {
       const trades = (lg.trades || []).filter((t) => t.pb && t.pb.state && !t.book_id && t.group !== "base");
       const chosen = new Set(trades.filter((t) => t.result_pct !== null && t.result_pct > 0 && !["waiting", "open"].includes(t.status)).map((t) => t.id));
-      const list = h("div", { class: "condlist" }, ...trades.map((t) => h("label", { class: "chk" },
+      const list = h("div", { class: "condlist" }, ...trades.map((t) => h("label", { class: "chk", "data-stock": stockKey(t) },
         h("input", { type: "checkbox", checked: chosen.has(t.id), onchange: (ev) => { if (ev.target.checked) chosen.add(t.id); else chosen.delete(t.id); } }),
         " ", h("b", { class: "num", text: t.symbol }), " ", h("span", { class: "muted small", text: fmtDate(t.signal_date) + " · " + (t.side === "short" ? "שורט · " : "") + (t.label || t.status) }),
         t.result_pct !== null && t.result_pct !== undefined ? h("span", { class: "small " + (t.result_pct > 0 ? "up" : "neg") }, " ", num(fmtSigned(t.result_pct))) : null)));
@@ -3577,6 +3966,7 @@
       return helpOn(h("div", { class: "combolegacy" }, h("h3", { text: "עסקאות מלפני שהמסננים נשמרו" }),
         h("p", { class: "small" }, comboStats(lg)),
         h("p", { class: "hint", text: "לעסקאות האלה לא נשמר הצירוף. מה שכן ידוע: מה היה במניה ביום האיתות (נלקח מהסריקות השמורות). סמן עסקאות, למשל את אלה שהרוויחו, והתוכנה תבנה מהן את המסנן הצר ביותר שכולן עוברות. זה שחזור, לא המסנן המדויק שהיה אז." }),
+        trades.length > 5 ? stockSearch("combos-legacy", list, "חיפוש מניה ברשימה") : null,
         trades.length ? list : h("p", { class: "muted small", text: "לאף אחת מהן לא נמצאו נתוני המניה מיום האיתות (הסריקות של אותם ימים כבר לא שמורות)." }),
         trades.length ? h("div", { class: "actions" }, go, h("span", { class: "muted small", text: "מסומנות מראש: אלה שנסגרו ברווח." })) : null), "combo-rebuild");
     };
@@ -3588,88 +3978,113 @@
   }
   function simCard(it) {
     const r = { symbol: it.symbol, market: it.market };
-    const live = it.status === "waiting" || it.status === "open";
-    const good = it.result_r !== null && it.result_r > 0;
-    const res = it.result_pct === null ? "–" : [num(fmtSigned(it.result_pct), it.result_pct < 0 ? "neg" : ""),
-      it.result_r === null ? "" : h("span", { class: "muted num", text: "  (" + rSigned(it.result_r) + ")" })];
-    const tiers = Object.fromEntries((S.state.filters.tiers || []).map((t) => [t.id, t.name]));
-    const cell = (label, value, topic, say) => helpOn(h("div", {}, h("span", { class: "muted small", text: label }), h("b", {}, value)), topic, say);
-    const P = (v) => fmtPrice(v, it.market);
-    const sh = it.side === "short";
-    const risk1 = it.limit_price && it.stop ? Math.abs(it.limit_price - it.stop) : null;
-    const fills = it.fill_price ? [num(fmtPrice(it.fill_price, it.market)), h("span", { class: "muted small", text: " ב-" + fmtDate(it.fill_date) })]
-                                : it.manual && it.manual.entry_type === "MKT" ? ["בפתיחה הבאה"]
-                                : it.manual && it.manual.entry_type === "STP" ? ["בהפעלה ב-", num(fmtPrice(it.limit_price, it.market))]
-                                : [it.side === "short" ? "לפחות " : "עד ", num(fmtPrice(it.limit_price, it.market))];
-    const guide = h("details", { class: "more bg-wrap" + (good ? " good" : ""), "data-help": "sim-broker" }, h("summary", { text: "איך לבצע את זה בברוקר שלך, צעד אחר צעד" }),
-      it.exit_hold ? fmHoldGuide({ market: it.market, shares: it.shares || null, plan: { side: it.side, limit: it.limit_price, valid_days: it.valid_days, exit_hold: it.exit_hold, entry: it.limit_price } }) : brokerGuide({ market: it.market, side: it.side, limit: it.limit_price, stop: it.stop, target: it.target, exit_ma: it.exit_ma || null, valid_days: it.valid_days,
-        max_days: it.max_days, shares: it.shares, signal_date: it.signal_date, status: it.status, fill_date: it.fill_date,
-        fill_price: it.fill_price, exit_date: it.exit_date, note: it.note, manual_orders: it.manual ? it.orders.map((o) => o.text) : null }));
-    const body = h("div", { class: "sim-body", hidden: !S.simOpen.has(it.id) },
-      live ? liveLine(it.symbol, it.market, { price: it.last_close }, it.side) : null,
-      live && !it.exit_hold ? warnEl(null, { symbol: it.symbol, market: it.market, side: sh ? "short" : "long", stop: it.stop || null, signal_date: it.signal_date }) : null,
-      it.due_text ? helpOn(h("div", { class: "banner warn" }, h("span", {}, h("b", { text: "מחר בפתיחה: " }), it.due_text)), "sim-ma-due") : null,
-      live && !it.manual && !it.exit_hold ? h("div", { class: "actions" }, tvTradeButton({ symbol: it.symbol, market: it.market, side: it.side, limit: it.limit_price, stop: it.stop,
-        target: it.target, exit_ma: it.exit_ma || null, valid_days: it.valid_days, max_days: it.max_days, signal_date: it.signal_date, status: it.status, fill_date: it.fill_date,
-        sector: it.sector || null, earnings: it.next_earnings_date || null,
-        shares: it.shares || sizing({ market: it.market, plan: { limit: it.limit_price, entry: it.limit_price, stop: it.stop, target: it.target, side: it.side } }).shares || null }))
-        : null,
-      guide,
-      helpOn(h("h4", { text: "הפקודות שהסימולטור מבצע" }), "sim-orders"),
-      h("ul", { class: "small" }, ...it.orders.map((o) => h("li", { text: o.text }))),
-      it.note ? h("p", { class: "hint", text: it.note }) : null,
-      simComboBox(it),
-      (it.filters || []).length ? helpOn(h("h4", { text: "איך המניה עמדה במסננים ביום האיתות (" + fmtDate(it.signal_date) + ")" }), "sim-filters-day") : null,
-      h("ul", { class: "flist" }, ...(it.filters || []).map((f) => h("li", { class: f.status },
-        h("span", { class: "ic", text: { pass: "✓", near: "", fail: "✕", na: "–" }[f.status] || "" }),
-        h("div", {}, h("div", { class: "fname", text: f.name + (f.status === "near" ? " (כמעט)" : "") }), h("div", { class: "ftext", text: f.text || "" })),
-        h("span", { class: "pts", text: f.required ? "חובה" : (f.weight ? fmtNum(f.weight, 0) + " נק׳" : "מידע") })))),
-      h("div", { class: "actions" },
-        h("a", { class: "btn", href: tvLink(r), target: "_blank", rel: "noopener", text: "פתח ב-TradingView" }),
-        live ? h("button", { class: "btn", text: it.status === "waiting" ? "בטל את פקודת הכניסה" : "סגור עכשיו במחיר האחרון",
-          onclick: async () => { const x = await api("/api/sim/close", { id: it.id }); if (!x.ok) toast(x.message, true); renderSim(); } }) : null,
-        h("button", { class: "btn danger", text: "מחק",
-          onclick: async () => { if (confirm("למחוק את העסקה המדומה של " + it.symbol + "?")) { await api("/api/sim/delete", { id: it.id }); renderSim(); } } })));
-    const top = h("button", { class: "sim-top", type: "button", "aria-expanded": S.simOpen.has(it.id) ? "true" : "false" },
-      h("div", { class: "sim-title" }, h("b", { class: "num", dir: "ltr", text: shownSymbol(r) }), " ",
-        // 2.79, user 2026-12-15: "say in the simulator which trade it is, long or short" - always, with the engine that found it
-        h("span", { class: "sidebadge " + (sh ? "short" : "long"), "data-help": "sim-side", "data-say": sh ? "שורט ↓: עסקה שמרוויחה כשהמחיר של " + shownSymbol(r) + " יורד. הכניסה היא מכירה בחסר, הסטופ מעל הכניסה והיעד מתחתיה." : "לונג ↑: עסקה שמרוויחה כשהמחיר של " + shownSymbol(r) + " עולה. הכניסה היא קנייה, הסטופ מתחת לכניסה והיעד מעליה.", title: sh ? "עסקת שורט: מרוויחה כשהמחיר יורד" : "עסקת לונג: מרוויחה כשהמחיר עולה", text: sh ? "שורט ↓" : "לונג ↑" }), " ",
-        it.engine && !it.manual ? h("span", { class: "tag", "data-help": "sim-side", "data-say": "המנוע שמצא את העסקה: " + ((ENGINE_NAME[sh ? "short" : "long"] || {})[it.engine] || it.engine) + ". " + ((ENGINE_HINT[sh ? "short" : "long"] || {})[it.engine] || "") + " כך אפשר לראות בסימולטור איזה מנוע מביא עסקאות טובות יותר.", text: (ENGINE_NAME[sh ? "short" : "long"] || {})[it.engine] || it.engine }) : null, " ",
-        it.manual ? h("span", { class: "tag", text: "ידנית · " + ({ MKT: "Market", LMT: "Limit", STP: "Stop", STPLMT: "Stop Limit" }[it.manual.entry_type] || "") }) : null, " ",
-        h("span", { class: "muted small", text: (it.name || "") + (it.tier ? " · " + (tiers[it.tier] || "") + " · ציון " + shownScore(it.score) : "") }), stockMeta(it, "block")),
-      helpOn(h("span", { class: "sim-status " + it.status + (good ? " good" : ""), text: it.label }), "sim-status", "מצב העסקה של " + shownSymbol(r) + ": " + it.label + "."),
-      simExitWhen(it),
-      h("div", { class: "sim-grid" },
-        cell("איתות", num(fmtDate(it.signal_date)), "sim-cell", "איתות: " + fmtDate(it.signal_date) + " - היום שבו הסריקה מצאה את " + shownSymbol(r) + ". הפקודות מתחילות לפעול מיום המסחר שאחריו."),
-        cell(sh ? "מכירה בחסר" : "כניסה", fills, "sim-cell", it.fill_price ? (sh ? "מכירה בחסר: נמכרה ב-" : "כניסה: נקנתה ב-") + P(it.fill_price) + " ב-" + fmtDate(it.fill_date) + "."
-          : (sh ? "מכירה בחסר: פקודה למכור לפחות ב-" : "כניסה: פקודת קנייה בלימיט, עד ") + P(it.limit_price) + ". היא עוד לא התמלאה" + (it.valid_days ? ", ותקפה " + it.valid_days + " ימי מסחר. אם המחיר לא יגיע אליה בזמן, העסקה \"לא בוצעה\"." : ".")),
-        cell(it.manual && it.manual.stop_type === "TRAIL" ? "סטופ נגרר" : "סטופ", it.stop ? num(P(it.stop)) : "–", "sim-cell", it.stop ? "סטופ: " + P(it.stop) + " - אם המחיר " + (sh ? "עולה" : "יורד") + " לשם, העסקה נסגרת בהפסד" + (risk1 ? " של בערך 1R (המרחק מהלימיט: " + P(risk1) + " למניה)" : "") + "." : "סטופ: אין סטופ בעסקה הזו."),
-        it.exit_hold ? cell("יציאה", "אחרי " + it.exit_hold + " ימים", "sim-cell", "יציאה: אין סטופ ואין יעד. " + fmHoldWords({ exit_hold: it.exit_hold }, sh) + ", כמו שהנוסחה נמדדה במנוע הגילוי.") :
-        it.exit_ma ? cell("יציאה", "ממוצע " + it.exit_ma + " ימים", "sim-cell", "יציאה: אין יעד. " + maExitWords(it, sh) + (it.due_text ? ". " + it.due_text : ". בכל ערב הסימולטור בודק את הסגירה מול הממוצע.")) :
-        cell("יעד", it.target ? num(P(it.target)) : "–", "sim-cell", it.target ? "יעד: " + P(it.target) + " - אם המחיר " + (sh ? "יורד" : "עולה") + " לשם, העסקה נסגרת ברווח" + (risk1 && it.limit_price ? " של בערך " + fmtNum(Math.abs(it.target - it.limit_price) / risk1, 1) + "R" : "") + "." : "יעד: אין יעד בעסקה הזו."),
-        cell(live ? "אחרון" : "יציאה", it.exit_price ? num(P(it.exit_price)) : (it.last_close ? num(P(it.last_close)) : "–"), "sim-cell", it.exit_price ? "יציאה: העסקה נסגרה ב-" + P(it.exit_price) + (it.exit_date ? " ב-" + fmtDate(it.exit_date) : "") + "." : it.last_close ? "אחרון: מחיר הסגירה האחרון שידוע לסימולטור, " + P(it.last_close) + "." : ""),
-        cell(live ? "רווח/הפסד עכשיו" : "תוצאה", res, "sim-cell", it.result_pct === null ? (live ? "רווח/הפסד עכשיו: העסקה עוד לא נכנסה." : "תוצאה: אין, העסקה לא נכנסה.")
-          : (live ? "רווח/הפסד עכשיו: " : "תוצאה: ") + fmtSigned(it.result_pct) + (it.result_r !== null ? " (" + rSigned(it.result_r) + ")" : "") + " - " + (it.result_pct >= 0 ? "רווח" : "הפסד") + " של " + fmtNum(Math.abs(it.result_pct), 1) + "% מהמחיר" + (it.result_r !== null ? ", כלומר פי " + fmtNum(Math.abs(it.result_r), 2) + " מהסכום שסיכנת" : "") + (live ? ". זה לפי המחיר האחרון, והעסקה עוד פתוחה." : ", אחרי עמלות.")),
-        cell("ימים בעסקה", num(String(it.days || 0)), "sim-cell", "ימים בעסקה: " + (it.days || 0) + " ימי מסחר מאז הכניסה" + (it.max_days ? ". אחרי " + it.max_days + " ימים העסקה נסגרת בסגירה של היום, גם בלי יעד או סטופ." : "."))));
     // 2.105, user 2026-12-19 (a screenshot: each trade a big open card, long scrolling): one short line for each trade -
     // the symbol, long or short, its state, the result and when - and a tap opens everything as before.
     const open = S.simOpen.has(it.id);
-    const full = h("div", { class: "sim-full", hidden: !open }, top, body);
-    body.hidden = false;
-    top.addEventListener("click", () => { body.hidden = !body.hidden; top.setAttribute("aria-expanded", String(!body.hidden)); if (!body.hidden) setTimeout(liveTick, 60); });
+    const full = h("div", { class: "sim-full", hidden: !open });
+    // 2.116: what opens (the grid, the orders, the broker guide, the filters of the signal day) is built the first time
+    // the trade opens. A closed line was about 145 screen elements, all built for every trade, again every minute.
+    let built = false;
+    const build = () => {
+      if (built) return;
+      built = true;
+      const live = it.status === "waiting" || it.status === "open";
+      const higher = it.side === "short" && !it.manual && it.entry_ref > 0 && it.limit_price > it.entry_ref;       // 2.126: a sale that waits over the close
+      const good = it.result_r !== null && it.result_r > 0;
+      const res = it.result_pct === null ? "–" : [num(fmtSigned(it.result_pct), it.result_pct < 0 ? "neg" : ""),
+        it.result_r === null ? "" : h("span", { class: "muted num", text: "  (" + rSigned(it.result_r) + ")" })];
+      const tiers = Object.fromEntries((S.state.filters.tiers || []).map((t) => [t.id, t.name]));
+      const cell = (label, value, topic, say) => helpOn(h("div", {}, h("span", { class: "muted small", text: label }), h("b", {}, value)), topic, say);
+      const P = (v) => fmtPrice(v, it.market);
+      const sh = it.side === "short";
+      const risk1 = it.limit_price && it.stop ? Math.abs(it.limit_price - it.stop) : null;
+      const fills = it.fill_price ? [num(fmtPrice(it.fill_price, it.market)), h("span", { class: "muted small", text: " ב-" + fmtDate(it.fill_date) })]
+                                  : it.manual && it.manual.entry_type === "MKT" ? ["בפתיחה הבאה"]
+                                  : it.manual && it.manual.entry_type === "STP" ? ["בהפעלה ב-", num(fmtPrice(it.limit_price, it.market))]
+                                  : [it.side === "short" ? "לפחות " : "עד ", num(fmtPrice(it.limit_price, it.market))];
+      const guide = h("details", { class: "more bg-wrap" + (good ? " good" : ""), "data-help": "sim-broker" }, h("summary", { text: "איך לבצע את זה בברוקר שלך, צעד אחר צעד" }),
+        it.exit_hold ? fmHoldGuide({ market: it.market, shares: it.shares || null, plan: { side: it.side, limit: it.limit_price, valid_days: it.valid_days, exit_hold: it.exit_hold, entry: it.limit_price } }) : brokerGuide({ market: it.market, side: it.side, limit: it.limit_price, stop: it.stop, target: it.target, exit_ma: it.exit_ma || null, valid_days: it.valid_days,
+          max_days: it.max_days, shares: it.shares, signal_date: it.signal_date, status: it.status, fill_date: it.fill_date,
+          over_pct: higher ? 100 * (it.limit_price / it.entry_ref - 1) : null,
+          fill_price: it.fill_price, exit_date: it.exit_date, note: it.note, manual_orders: it.manual ? it.orders.map((o) => o.text) : null }));
+      const body = h("div", { class: "sim-body", hidden: !S.simOpen.has(it.id) },
+        live ? liveLine(it.symbol, it.market, { price: it.last_close }, it.side) : null,
+        live && !it.exit_hold ? warnEl(null, { symbol: it.symbol, market: it.market, side: sh ? "short" : "long", stop: it.stop || null, signal_date: it.signal_date,
+          week: it.frame === "week", ref: it.entry_ref || null, sell: higher && it.status === "waiting" ? it.limit_price : null }) : null,
+        it.due_text ? helpOn(h("div", { class: "banner warn" }, h("span", {}, h("b", { text: "מחר בפתיחה: " }), it.due_text)), "sim-ma-due") : null,
+        live && !it.manual && !it.exit_hold ? h("div", { class: "actions" }, tvTradeButton({ symbol: it.symbol, market: it.market, side: it.side, limit: it.limit_price, stop: it.stop,
+          target: it.target, exit_ma: it.exit_ma || null, valid_days: it.valid_days, max_days: it.max_days, signal_date: it.signal_date, status: it.status, fill_date: it.fill_date,
+          sector: it.sector || null, earnings: it.next_earnings_date || null,
+          shares: it.shares || sizing({ market: it.market, plan: { limit: it.limit_price, entry: it.limit_price, stop: it.stop, target: it.target, side: it.side } }).shares || null }))
+          : null,
+        guide,
+        helpOn(h("h4", { text: "הפקודות שהסימולטור מבצע" }), "sim-orders"),
+        h("ul", { class: "small" }, ...it.orders.map((o) => h("li", { text: o.text }))),
+        it.note ? h("p", { class: "hint", text: it.note }) : null,
+        simComboBox(it),
+        (it.filters || []).length ? helpOn(h("h4", { text: "איך המניה עמדה במסננים ביום האיתות (" + fmtDate(it.signal_date) + ")" }), "sim-filters-day") : null,
+        h("ul", { class: "flist" }, ...(it.filters || []).map((f) => h("li", { class: f.status },
+          h("span", { class: "ic", text: { pass: "✓", near: "", fail: "✕", na: "–" }[f.status] || "" }),
+          h("div", {}, h("div", { class: "fname", text: f.name + (f.status === "near" ? " (כמעט)" : "") }), h("div", { class: "ftext", text: f.text || "" })),
+          h("span", { class: "pts", text: f.required ? "חובה" : (f.weight ? fmtNum(f.weight, 0) + " נק׳" : "מידע") })))),
+        h("div", { class: "actions" },
+          h("a", { class: "btn", href: tvLink(r), target: "_blank", rel: "noopener", text: "פתח ב-TradingView" }),
+          live ? h("button", { class: "btn", text: it.status === "waiting" ? "בטל את פקודת הכניסה" : "סגור עכשיו במחיר האחרון",
+            onclick: async () => { const x = await api("/api/sim/close", { id: it.id }); if (!x.ok) toast(x.message, true); renderSim(); } }) : null,
+          h("button", { class: "btn danger", text: "מחק",
+            onclick: async () => { if (confirm("למחוק את העסקה המדומה של " + it.symbol + "?")) { await api("/api/sim/delete", { id: it.id }); renderSim(); } } })));
+      const top = h("button", { class: "sim-top", type: "button", "aria-expanded": S.simOpen.has(it.id) ? "true" : "false" },
+        h("div", { class: "sim-title" }, h("b", { class: "num", dir: "ltr", text: shownSymbol(r) }), " ",
+          // 2.79, user 2026-12-15: "say in the simulator which trade it is, long or short" - always, with the engine that found it
+          h("span", { class: "sidebadge " + (sh ? "short" : "long"), "data-help": "sim-side", "data-say": sh ? "שורט ↓: עסקה שמרוויחה כשהמחיר של " + shownSymbol(r) + " יורד. הכניסה היא מכירה בחסר, הסטופ מעל הכניסה והיעד מתחתיה." : "לונג ↑: עסקה שמרוויחה כשהמחיר של " + shownSymbol(r) + " עולה. הכניסה היא קנייה, הסטופ מתחת לכניסה והיעד מעליה.", title: sh ? "עסקת שורט: מרוויחה כשהמחיר יורד" : "עסקת לונג: מרוויחה כשהמחיר עולה", text: sh ? "שורט ↓" : "לונג ↑" }), " ",
+          it.engine && !it.manual ? h("span", { class: "tag", "data-help": "sim-side", "data-say": "המנוע שמצא את העסקה: " + ((ENGINE_NAME[sh ? "short" : "long"] || {})[it.engine] || it.engine) + ". " + engineHint(sh ? "short" : "long", it.engine, it.frame === "week") + " כך אפשר לראות בסימולטור איזה מנוע מביא עסקאות טובות יותר.", text: (ENGINE_NAME[sh ? "short" : "long"] || {})[it.engine] || it.engine }) : null, " ",
+          it.frame === "week" && !it.manual ? h("span", { class: "tag", "data-help": "scan-frame", "data-say": "העסקה הזו נמצאה בסריקה של הגרף השבועי.", text: "גרף שבועי" }) : null, " ",
+          it.manual ? h("span", { class: "tag", text: "ידנית · " + ({ MKT: "Market", LMT: "Limit", STP: "Stop", STPLMT: "Stop Limit" }[it.manual.entry_type] || "") }) : null, " ",
+          h("span", { class: "muted small", text: (it.name || "") + (it.tier ? " · " + (tiers[it.tier] || "") + " · ציון " + shownScore(it.score) : "") }), stockMeta(it, "block")),
+        helpOn(h("span", { class: "sim-status " + it.status + (good && it.status !== "open" && it.status !== "waiting" ? " good" : ""), text: it.label }), "sim-status", "מצב העסקה של " + shownSymbol(r) + ": " + it.label + "."),
+        simExitWhen(it),
+        h("div", { class: "sim-grid" },
+          cell("איתות", num(fmtDate(it.signal_date)), "sim-cell", "איתות: " + fmtDate(it.signal_date) + " - היום שבו הסריקה מצאה את " + shownSymbol(r) + ". הפקודות מתחילות לפעול מיום המסחר שאחריו."),
+          cell(sh ? "מכירה בחסר" : "כניסה", fills, "sim-cell", it.fill_price ? (sh ? "מכירה בחסר: נמכרה ב-" : "כניסה: נקנתה ב-") + P(it.fill_price) + " ב-" + fmtDate(it.fill_date) + "."
+            : (sh ? "מכירה בחסר: פקודה למכור לפחות ב-" : "כניסה: פקודת קנייה בלימיט, עד ") + P(it.limit_price) + ". היא עוד לא התמלאה" + (it.valid_days ? ", ותקפה " + it.valid_days + " ימי מסחר. אם המחיר לא יגיע אליה בזמן, העסקה \"לא בוצעה\"." : ".")),
+          cell(it.manual && it.manual.stop_type === "TRAIL" ? "סטופ נגרר" : "סטופ", it.stop ? num(P(it.stop)) : "–", "sim-cell", it.stop ? "סטופ: " + P(it.stop) + " - אם המחיר " + (sh ? "עולה" : "יורד") + " לשם, העסקה נסגרת בהפסד" + (risk1 ? " של בערך 1R (המרחק מהלימיט: " + P(risk1) + " למניה)" : "") + "." : "סטופ: אין סטופ בעסקה הזו."),
+          it.exit_hold ? cell("יציאה", "אחרי " + it.exit_hold + " ימים", "sim-cell", "יציאה: אין סטופ ואין יעד. " + fmHoldWords({ exit_hold: it.exit_hold }, sh) + ", כמו שהנוסחה נמדדה במנוע הגילוי.") :
+          it.exit_ma ? cell("יציאה", "ממוצע " + it.exit_ma + " ימים", "sim-cell", "יציאה: אין יעד. " + maExitWords(it, sh) + (it.due_text ? ". " + it.due_text : ". בכל ערב הסימולטור בודק את הסגירה מול הממוצע.")) :
+          cell("יעד", it.target ? num(P(it.target)) : "–", "sim-cell", it.target ? "יעד: " + P(it.target) + " - אם המחיר " + (sh ? "יורד" : "עולה") + " לשם, העסקה נסגרת ברווח" + (risk1 && it.limit_price ? " של בערך " + fmtNum(Math.abs(it.target - it.limit_price) / risk1, 1) + "R" : "") + "." : "יעד: אין יעד בעסקה הזו."),
+          cell(live ? "אחרון" : "יציאה", it.exit_price ? num(P(it.exit_price)) : (it.last_close ? num(P(it.last_close)) : "–"), "sim-cell", it.exit_price ? "יציאה: העסקה נסגרה ב-" + P(it.exit_price) + (it.exit_date ? " ב-" + fmtDate(it.exit_date) : "") + "." : it.last_close ? "אחרון: מחיר הסגירה האחרון שידוע לסימולטור, " + P(it.last_close) + "." : ""),
+          cell(live ? "רווח/הפסד עכשיו" : "תוצאה", res, "sim-cell", it.result_pct === null ? (live ? "רווח/הפסד עכשיו: העסקה עוד לא נכנסה." : "תוצאה: אין, העסקה לא נכנסה.")
+            : (live ? "רווח/הפסד עכשיו: " : "תוצאה: ") + fmtSigned(it.result_pct) + (it.result_r !== null ? " (" + rSigned(it.result_r) + ")" : "") + " - " + (it.result_pct >= 0 ? "רווח" : "הפסד") + " של " + fmtNum(Math.abs(it.result_pct), 1) + "% מהמחיר" + (it.result_r !== null ? ", כלומר פי " + fmtNum(Math.abs(it.result_r), 2) + " מהסכום שסיכנת" : "") + (live ? ". זה לפי המחיר האחרון, והעסקה עוד פתוחה." : ", אחרי עמלות.")),
+          cell("ימים בעסקה", num(String(it.days || 0)), "sim-cell", "ימים בעסקה: " + (it.days || 0) + " ימי מסחר מאז הכניסה" + (it.max_days ? ". אחרי " + it.max_days + " ימים העסקה נסגרת בסגירה של היום, גם בלי יעד או סטופ." : "."))));
+      body.hidden = false;
+      top.addEventListener("click", () => { body.hidden = !body.hidden; top.setAttribute("aria-expanded", String(!body.hidden)); if (!body.hidden) setTimeout(liveTick, 60); });
+      full.append(top, body);
+    };
+    if (open) build();
     const line = simLine(it);
     line.setAttribute("aria-expanded", open ? "true" : "false");
     line.addEventListener("click", () => {
+      if (full.hidden) build();
       full.hidden = !full.hidden;
       line.setAttribute("aria-expanded", String(!full.hidden));
       line.classList.toggle("on", !full.hidden);
       if (full.hidden) S.simOpen.delete(it.id); else { S.simOpen.add(it.id); setTimeout(liveTick, 60); }
     });
     if (open) line.classList.add("on");
-    return h("div", { class: "card sim-card" }, h("div", { class: "sim-row" }, selBox("sim", it.id, it.symbol), line), full);
+    return h("div", { class: "card sim-card side-" + (it.side === "short" ? "short" : "long") }, h("div", { class: "sim-row" }, selBox("sim", it.id, it.symbol), line), full);
   }
   const SIM_SHORT = { waiting: "ממתינה", open: "פתוחה", target: "טייק פרופיט", stop: "סטופ לוס", expired: "תום הזמן",
-    unfilled: "לא בוצעה", closed: "נסגרה ידנית", ma: "ממוצע 5 ימים" };
+    unfilled: "לא בוצעה", closed: "נסגרה ידנית", ma: "לפי הממוצע" };
+  // 2.112, user 2026-12-21: "on every stock in the simulator a green arrow up or a red arrow down, and the price
+  // online, refreshed every few seconds, so that I see by the arrows which trade goes the good way and which drifts
+  // the bad way". On each live trade (waiting or open): the newest price, today's change, and an arrow for the trade's
+  // own side - green ▲ when today's move is in its favour (a long rising, a short falling), red ▼ when against it.
+  // Kept fresh by liveTick: every 5 seconds while its market trades (10 when more than 10 are on the screen).
+  function simLive(it) {
+    const el = h("span", { class: "simlive", "data-live": it.symbol, "data-market": it.market || marketOf(it.symbol), "data-side": it.side === "short" ? "short" : "long" });
+    fillLive(el);
+    setTimeout(liveTick, 60);
+    return el;
+  }
   function simLine(it) {
     const sh = it.side === "short";
     const live = it.status === "waiting" || it.status === "open";
@@ -3687,7 +4102,10 @@
     return h("button", { type: "button", class: "sim-line", "data-help": "sim-line",
       "data-say": it.symbol + (sh ? ", שורט" : ", לונג") + ": " + (it.label || "") + ". לחיצה פותחת את כל הפרטים של העסקה." },
       h("b", { class: "num sim-sym", dir: "ltr", text: shownSymbol({ symbol: it.symbol, market: it.market }) }),
-      h("span", { class: "sim-dir " + (sh ? "short" : "long"), text: sh ? "↓" : "↑", title: sh ? "שורט" : "לונג" }),
+      // 2.113, user 2026-12-21: "a difference between short and long I can see" - a badge in the side's own colour
+      // (blue / orange, apart from the green and red that say good or bad), and the card's edge in the same colour
+      h("span", { class: "simside " + (sh ? "short" : "long"), text: sh ? "שורט ↓" : "לונג ↑" }),
+      live ? simLive(it) : null,
       h("span", { class: "sim-st " + it.status + (live ? "" : good ? " good" : " bad"), text: SIM_SHORT[it.status] || it.label }),
       h("span", { class: "sim-bits" }, ...bits.flatMap((x, k) => (k ? [h("span", { class: "muted", text: " · " }), x] : [x]))),
       h("span", { class: "sim-chev", "aria-hidden": "true", text: "⌄" }));
@@ -3699,6 +4117,31 @@
     const u = q.toUpperCase();
     return String(it.symbol || "").toUpperCase().includes(u) || String(it.name || "").toUpperCase().includes(u);
   }
+  // 2.111, user 2026-12-21 (a voice call): "in every page that has a set of stocks, a search, to get to the stock I
+  // want at once". One box for any list: it hides the items (data-stock: symbol and name) that do not match, and a
+  // group (data-stock-group) left with none. What was typed stays while the page refreshes.
+  function stockSearch(key, root, place) {
+    const input = h("input", { type: "search", class: "listsearch", placeholder: "🔍 " + (place || "חיפוש מניה"), value: S.listQ[key] || "",
+      autocomplete: "off", dir: "auto", "aria-label": place || "חיפוש מניה ברשימה" });
+    const none = h("p", { class: "muted small listsearch-none", hidden: true, text: "אין ברשימה מניה כזו." });
+    const run = () => {
+      const q = input.value.trim().toUpperCase();
+      S.listQ[key] = input.value.trim();
+      let shown = 0;
+      root.querySelectorAll("[data-stock]").forEach((el) => {
+        const ok = !q || String(el.dataset.stock || "").toUpperCase().includes(q);
+        el.hidden = !ok;
+        if (ok) shown += 1;
+        if (ok && q && el.tagName === "DETAILS") el.open = true;
+      });
+      root.querySelectorAll("[data-stock-group]").forEach((g) => { g.hidden = !!q && !g.querySelector("[data-stock]:not([hidden])"); });
+      none.hidden = !q || shown > 0;
+    };
+    input.addEventListener("input", run);
+    setTimeout(run, 0);
+    return h("div", { class: "listsearch-wrap", "data-help": "list-search" }, input, none);
+  }
+  const stockKey = (it) => [it.symbol || "", shownSymbol(it), it.name || ""].join(" ");
   function simSearch(items, onPick) {
     const box = h("div", { class: "simsearch", "data-help": "sim-search" });
     const input = h("input", { type: "search", class: "simsearch-in", placeholder: "🔍 חיפוש מניה בסימולטור", value: S.simQ || "", autocomplete: "off",
@@ -3799,7 +4242,7 @@
         });
         const delBtn = h("button", { class: "btn small", text: "מחק", title: "מוחק את הרשומה, לא נחשב כעסקה סגורה" });
         delBtn.addEventListener("click", async () => { if (confirm("למחוק את הרשומה של " + it.symbol + "?")) { await api("/api/portfolio/delete", { id: it.id }); renderPortfolio(); } });
-        body.append(h("tr", { class: near ? "pick" : "" },
+        body.append(h("tr", { class: near ? "pick" : "", "data-stock": stockKey(it) },
           h("td", {}, selBox("portfolio", it.id, it.symbol), h("b", { class: "num", text: it.symbol }), stockMeta(it, "block"), it.note ? h("div", { class: "muted small", text: it.note }) : null),
           h("td", {}, num(fmtNum(it.entry, 2))), h("td", {}, it.price != null ? num(fmtNum(it.price, 2)) : "–"),
           h("td", {}, it.pl_pct != null ? h("b", { class: it.pl_pct >= 0 ? "up" : "down" }, num(fmtSigned(it.pl_pct, 1))) : "–"),
@@ -3813,7 +4256,7 @@
       table.append(body);
       parts.push(h("div", { class: "card" }, h("h2", { text: "פוזיציות פתוחות (" + data.open.length + ")" }),
         data.at ? h("p", { class: "muted small", text: "המחירים עודכנו ב-" + String(data.at).slice(11, 19) + (S.portNext - Date.now() <= 60000 ? " · השוק פתוח: מתעדכן כל דקה כל עוד המסך הזה פתוח" : "") }) : null,
-        h("div", { class: "selhead" }, T.head), table));
+        h("div", { class: "selhead" }, T.head), data.open.length > 3 ? stockSearch("portfolio", table, "חיפוש מניה בתיק") : null, table));
     } else parts.push(h("div", { class: "emptystate" }, h("p", { text: "אין פוזיציות פתוחות. הוסף עסקה כדי להתחיל לעקוב." })));
     const rep = data.report || {};
     const months = (data.months || []).slice();
@@ -3943,7 +4386,7 @@
     for (const it of items) {
       const status = it.score === undefined ? "עוד לא נבדקה" : it.by_engines ? it.verdict : it.close_to_breakout ? "קרובה לפריצה: חסרה רק הפריצה" : (it.failed_required && it.failed_required.length ? "חסר: " + it.failed_required.join(", ") : it.verdict);
       const del = h("button", { class: "btn small", text: "הסר", onclick: async () => { const res = await api("/api/watch/remove", { symbol: it.symbol }); apply(res); } });
-      body.append(h("tr", { class: it.close_to_breakout ? "pick" : "" },
+      body.append(h("tr", { class: it.close_to_breakout ? "pick" : "", "data-stock": stockKey(it) },
         h("td", {}, selBox("watch", it.symbol, it.symbol), h("b", { class: "num", text: it.symbol }), stockMeta(it, "block"), it.note ? h("div", { class: "muted small", text: it.note }) : null),
         h("td", {}, it.score === undefined ? "–" : num(it.by_engines ? String(Math.round(it.score)) : shownScore(it.score) + "%")),
         h("td", {}, it.change == null ? "–" : h("span", { class: it.change >= 0 ? "up" : "down" }, num(sgn(it.change, 1) + " נק׳"))),
@@ -3954,7 +4397,8 @@
         h("td", {}, del)));
     }
     table.append(body);
-    root.replaceChildren(head, pw, h("div", { class: "card" }, h("div", { class: "selhead" }, T.head), table), T.bar);
+    root.replaceChildren(head, pw, h("div", { class: "card" }, h("div", { class: "selhead" }, T.head),
+      items.length > 3 ? stockSearch("watch", table, "חיפוש מניה ברשימת המעקב") : null, table), T.bar);
   }
 
   // 2.58, user: "an alert when a stock's price rises or falls - many of mine are in a range. It has to run in the
@@ -4128,32 +4572,35 @@
     const secs = new Map();
     for (const r of best.values()) {
       const g = r.group;
-      const engs = g === "base" ? ["base"] : [...new Set((r.overall.engines || [engineOf(r)]))].sort((a, b) => ENGINE_ORDER.indexOf(a) - ENGINE_ORDER.indexOf(b));
+      const engs = g === "base" ? ["base"] : [...new Set((r.overall.engines || [engineOf(r)]))].sort((a, b) => engineRank(a, g) - engineRank(b, g));
       const key = g + "|" + engs.join("+");
       if (!secs.has(key)) secs.set(key, { g, engs, rows: [] });
       secs.get(key).rows.push(r);
     }
-    const order = (x) => (x.g === "long" ? 0 : x.g === "short" ? 1 : 2) * 100 - x.engs.length * 10 + ENGINE_ORDER.indexOf(x.engs[0]);
+    const order = (x) => (x.g === "long" ? 0 : x.g === "short" ? 1 : 2) * 100 - x.engs.length * 10 + engineRank(x.engs[0], x.g);
     const list = [...secs.values()].sort((a, b) => order(a) - order(b));
     const card = h("div", { class: "card", "data-help": "board-overall" }, h("h2", { text: "ציון כללי לכל המניות של הסריקה האחרונה" }),
-      h("p", { class: "hint", text: "הציון מ-0 עד 100: מגמה חודשית, איתות היום, כמה מנועים מצאו את המניה, המסננים שלך, הסיכון, גודל החברה והמחזור. מניות שאותם מנועים מצאו נמצאות באותה חלוקה. סריקה של " + fmtDate(((run.summary || {}).as_of) || run.finished) + "." }));
+      h("p", { class: "hint", text: "הציון מ-0 עד 100: מגמה " + (runWeek() ? "שבועית" : "חודשית") + ", איתות היום, כמה מנועים מצאו את המניה, המסננים שלך, הסיכון, גודל החברה והמחזור. מניות שאותם מנועים מצאו נמצאות באותה חלוקה. סריקה של " + fmtDate(((run.summary || {}).as_of) || run.finished) + "." }));
+    const groups = h("div", {});                 // 2.111: each engine's list a group of the search
     for (const x of list) {
       const title = x.g === "base" ? "דשדוש" : (x.g === "short" ? "שורט: " : "לונג: ") + x.engs.map((e) => (ENGINE_NAME[x.g] || {})[e] || e).join(" + ");
       x.rows.sort((a, b) => (b.overall.score || 0) - (a.overall.score || 0));
-      card.append(h("h3", { class: "enghead", "data-help": "board-overall", "data-say": title + ": " + x.rows.length + " מניות. " + (x.engs.length > 1 ? "כל המנועים האלה מצאו כל אחת מהן, ולכן הן מקבלות בונוס בציון." : x.g === "base" ? "מניות בדשדוש, לפי הציון של דשדוש." : "רק המנוע הזה מצא אותן.") + " הסדר: מהציון הגבוה לנמוך." }, title, " ", h("span", { class: "hint", text: "(" + x.rows.length + ")" })),
-        h("div", { class: "statlist" }, x.rows.slice(0, 30).map((r) => h("div", { class: "statrow", style: "cursor:pointer", onclick: () => openStock(r.symbol), "data-help": "board-overall", "data-say": scoreSay(r) + " נגיעה בשורה (בלי העוזר) פותחת את המניה." },
+      groups.append(h("div", { "data-stock-group": "1" }, h("h3", { class: "enghead", "data-help": "board-overall", "data-say": title + ": " + x.rows.length + " מניות. " + (x.engs.length > 1 ? "כל המנועים האלה מצאו כל אחת מהן, ולכן הן מקבלות בונוס בציון." : x.g === "base" ? "מניות בדשדוש, לפי הציון של דשדוש." : "רק המנוע הזה מצא אותן.") + " הסדר: מהציון הגבוה לנמוך." }, title, " ", h("span", { class: "hint", text: "(" + x.rows.length + ")" })),
+        h("div", { class: "statlist" }, x.rows.slice(0, 30).map((r) => h("div", { class: "statrow", "data-stock": stockKey(r), style: "cursor:pointer", onclick: () => openStock(r.symbol), "data-help": "board-overall", "data-say": scoreSay(r) + " נגיעה בשורה (בלי העוזר) פותחת את המניה." },
           h("div", { class: "st-name" }, h("b", { class: "tick", dir: "ltr", text: shownSymbol(r) }), " ", h("span", { class: "muted small", text: r.name || "" })),
-          h("div", { class: "st-nums" }, overallBadge(r), " ", h("span", { class: "muted small", text: (r.overall.parts || []).filter((p) => p[1] !== 0).map((p) => p[1] < 0 ? p[0] + " (" + p[1] + ")" : p[0] + (p[1] < p[2] ? " (" + p[1] + "/" + p[2] + ")" : "")).join(" · ") }))))));
+          h("div", { class: "st-nums" }, overallBadge(r), " ", h("span", { class: "muted small", text: (r.overall.parts || []).filter((p) => p[1] !== 0).map((p) => p[1] < 0 ? p[0] + " (" + p[1] + ")" : p[0] + (p[1] < p[2] ? " (" + p[1] + "/" + p[2] + ")" : "")).join(" · ") })))))));
     }
+    card.append(rows.length > 6 ? stockSearch("board", groups, "חיפוש מניה בלוח") : null, groups);
     return card;
   }
   // 2.79: each new engine's own record, from the day it started (kept apart from the correction strategy's numbers)
   function engCard(b) {
     if (!(b.engines || []).length) return null;
     return h("div", { class: "card", "data-help": "board-engines" }, h("h2", { text: "המנועים החדשים: מה קרה לאיתותים שלהם" }),
-      h("p", { class: "hint", text: "כל מנוע נספר לחוד, לונג ושורט בנפרד, מהיום שבו התחיל לרוץ. האיתותים שלו לא נכנסים למספרים של \"תיקון וחזרה\". תוצאה באחוזים אחרי עלויות." }),
-      h("div", { class: "statlist" }, b.engines.map((x) => h("div", { class: "statrow", "data-help": "board-engines", "data-say": x.label + (x.side === "short" ? " (שורט)" : " (לונג)") + ": " + (!x.n ? "עוד לא נרשם אף איתות של המנוע הזה." : x.n + " איתותים מאז " + fmtDate(x.first) + ". " + x.open + " עדיין פתוחים, " + x.closed + " נסגרו" + (x.closed ? ", מהם " + x.won + " ברווח, ובממוצע " + dsPct(x.avg_pct) + " לעסקה אחרי עלויות." : ".") + (x.closed < 30 ? " פחות מ-30 עסקאות שנסגרו: עוד מוקדם לשפוט את המנוע." : "")) },
-        h("div", { class: "st-name" }, h("span", { class: "sidebadge " + (x.side === "short" ? "short" : "long"), text: x.side === "short" ? "שורט ↓" : "לונג ↑" }), " ", x.label),
+      h("p", { class: "hint", text: "כל מנוע נספר לחוד, לונג ושורט בנפרד, והגרף השבועי והיומי בנפרד, מהיום שבו התחיל לרוץ. האיתותים שלו לא נכנסים למספרים של \"תיקון וחזרה\". תוצאה באחוזים אחרי עלויות." }),
+      h("div", { class: "statlist" }, b.engines.map((x) => h("div", { class: "statrow", "data-help": "board-engines", "data-say": x.label + (x.side === "short" ? " (שורט)" : " (לונג)") + (x.engine === "spike" ? "" : ", איתותים מהגרף ה" + (x.frame === "week" ? "שבועי" : "יומי")) + ": " + (!x.n ? "עוד לא נרשם אף איתות של המנוע הזה." : x.n + " איתותים מאז " + fmtDate(x.first) + ". " + x.open + " עדיין פתוחים, " + x.closed + " נסגרו" + (x.closed ? ", מהם " + x.won + " ברווח, ובממוצע " + dsPct(x.avg_pct) + " לעסקה אחרי עלויות." : ".") + (x.closed < 30 ? " פחות מ-30 עסקאות שנסגרו: עוד מוקדם לשפוט את המנוע." : "")) },
+        h("div", { class: "st-name" }, h("span", { class: "sidebadge " + (x.side === "short" ? "short" : "long"), text: x.side === "short" ? "שורט ↓" : "לונג ↑" }), " ", x.label,
+          x.engine === "spike" ? null : h("span", { class: "muted small", text: x.frame === "week" ? " · שבועי" : " · יומי" })),
         !x.n ? h("div", { class: "st-nums muted", text: "עוד לא נרשם איתות" })
           : h("div", { class: "st-nums" }, num(String(x.n)), " איתותים מ-", num(fmtDate(x.first)), " · ", num(String(x.open)), " פתוחות · ", num(String(x.closed)), " נסגרו",
             x.closed ? [" · ", num(String(x.won)), " ברווח · ", h("b", { class: (x.avg_pct > 0 ? "up" : "neg") + " num", text: dsPct(x.avg_pct) }), " לעסקה"] : "",
@@ -4169,7 +4616,7 @@
       h("h2", { text: "הנוסחאות של מנוע הגילוי: מה קרה מאז שהופעלו" }),
       h("p", { class: "hint", text: "כל נוסחה נספרת לחוד, רק על איתותים מהיום שבו הופעלה בסריקה: אלה ימים שאף בדיקה לא ראתה. תוצאה באחוזים אחרי עלויות (לנוסחה שמחזיקה כמה ימים אין סטופ, ולכן אין R)." }),
       h("div", { class: "statlist" }, b.formulas.map((x) => h("div", { class: "statrow" },
-        h("div", { class: "st-name" }, (x.side === "short" ? "שורט: " : "לונג: ") + x.label, h("span", { class: "muted small", text: " · " + (x.exit_label || "") + (x.active ? "" : " · כבויה עכשיו") })),
+        h("div", { class: "st-name" }, (x.side === "short" ? "שורט: " : "לונג: ") + x.label, h("span", { class: "muted small", text: " · " + (x.exit_label || "") + (x.active ? x.wait ? " · ממתינה: קוראת גרף יומי" : "" : " · כבויה עכשיו") })),
         !x.n ? h("div", { class: "st-nums muted" }, "פעילה מ-", num(fmtDate(x.active_since)), " · עדיין לא נרשם איתות" + (((S.state || {}).settings || {}).demo_mode ? " (סריקה במצב הדגמה לא נרשמת בלוח)" : ""))
           : h("div", { class: "st-nums" }, num(String(x.n)), " איתותים מ-", num(fmtDate(x.first)), " · ", num(String(x.open)), " פתוחות · ", num(String(x.closed)), " נסגרו",
           x.closed ? [" · ", num(String(x.won)), " ברווח · ", h("b", { class: (x.avg_pct > 0 ? "up" : "neg") + " num", text: dsPct(x.avg_pct) }), " לעסקה"] : "",
@@ -4258,7 +4705,7 @@
       const sn = SH.now || {}, so = SH.older || {};
       const card = h("div", { class: "card" },
         h("h2", { text: "שורט: מה קרה לאותות השורט (בנפרד מהלונג)" }),
-        h("p", { class: "hint", text: "אות שורט נרשם כשיש את התמונה של הקנייה בתיקון, הפוכה: מגמה חודשית יורדת, תיקון קטן למעלה, נר אדום היום, ומניה סחירה. " +
+        h("p", { class: "hint", text: "אות שורט נרשם כשיש את התמונה של הקנייה בתיקון, הפוכה: מגמה " + (scanWeek() ? "שבועית" : "חודשית") + " יורדת, תיקון למעלה, נר אדום " + (scanWeek() ? "השבוע" : "היום") + ", ומניה סחירה. " +
           "הוא נבדק בפקודות של שורט: מכירה בלימיט, סטופ קנייה מעל שיא התיקון, יעד באותו מרחק מתחת (1:1), ויציאה בזמן. " +
           "אותות השורט נרשמים מגרסה 2.65, ולא נכנסים לאף מספר של הלונג. ההצעות המוקדמות (לפני הנר האדום) לא נרשמות." +
           (SH.since ? " ההגדרות הנוכחיות: מ-" + fmtDate(SH.since) + "." : "") }));
@@ -4357,20 +4804,49 @@
     short: [["any", "לפי אחת משלוש הקריאות"], ["green", "3 נרות אדומים ברצף"], ["closes", "3 סגירות יורדות"], ["hhhl", "שיאים ושפלים יורדים"], ["off", "בלי תנאי חודשי"]] };
   const PB_REBOUND = { long: { big: "נר ירוק עם גוף גדול", engulf: "נר ירוק בולע", two_small: "שני נרות ירוקים" },
     short: { big: "נר אדום עם גוף גדול", engulf: "נר אדום בולע", two_small: "שני נרות אדומים" } };
+  // 2.117, user 2026-12-22: "a big candle that swallows the red one before it, or two small ones that swallow it
+  // together, and of course the red one before has a volume worth swallowing ... the reverse for a short"
+  const PB_SWALLOW = { long: "בליעה עם נפח: נר גדול או שני נרות שבולעים את הנר האדום", short: "בליעה עם נפח: נר גדול או שני נרות שבולעים את הנר הירוק" };
+  const SWALLOW_VOLS = [[1, "פי 1 (ממוצע ומעלה)"], [1.2, "פי 1.2"], [1.5, "פי 1.5"], [2, "פי 2"]];
+  function returnText(b, g) {
+    const out = (b.rebound || []).map((k) => PB_REBOUND[g][k]);
+    // 2.119: any candle (or two together) that swallowed the last one of the correction, and that one's volume
+    const vol = b.cover ? b.cover_vol : b.swallow;
+    if (vol) out.push((b.cover === "two" ? "ביחד בלעו את הנר שלפניהם" : "בליעה") + ", נפח הנר שנבלע פי " + fmtNum(vol, 1));
+    else if (vol === 0) out.push("בליעה, בלי נתוני נפח");
+    return out.join(", ") || "–";
+  }
   const PB_MONTH_SHORT = { long: { green: "ירוקים", closes: "סגירות עולות", hhhl: "שיאים ושפלים" }, short: { green: "אדומים", closes: "סגירות יורדות", hhhl: "שיאים ושפלים יורדים" } };
   const PB_GROUPS = [["long", "לונג: כל המנועים"], ["short", "שורט: כל המנועים"], ["base", "דשדוש"]];
   // 2.79: several filter engines side by side (scanner/engines.py), each long engine with its short mirror
   const ENGINE_ORDER = ["pullback", "breakout", "bounce", "retest"];
+  // 2.126: an engine of the short side alone (scanner/engines.py SHORT_ONLY)
+  const enginesOf = (side) => (side === "short" ? ENGINE_ORDER.concat(["spike"]) : ENGINE_ORDER);
+  const engineRank = (e, side) => { const k = enginesOf(side).indexOf(e); return k < 0 ? 9 : k; };
   const ENGINE_NAME = { long: { pullback: "תיקון וחזרה", breakout: "פריצת התנגדות", bounce: "היתקלות בתמיכה וחזרה למעלה", retest: "פריצה, חזרה לקו ואחיזה" },
-    short: { pullback: "תיקון וחזרה (שורט)", breakout: "שבירת תמיכה", bounce: "היתקלות בהתנגדות וחזרה למטה", retest: "שבירה, חזרה לקו ודחייה" } };
-  const ENGINE_HINT = { long: { pullback: "מגמת עלייה בגרף החודשי, תיקון ביומי, וחזרה לעלייה היום.",
+    short: { pullback: "תיקון וחזרה (שורט)", breakout: "שבירת תמיכה", bounce: "היתקלות בהתנגדות וחזרה למטה", retest: "שבירה, חזרה לקו ודחייה", spike: "זינוק במניה חלשה" } };
+  const ENGINE_HINT = { long: { pullback: "מגמת עלייה בגרף החודשי, תיקון ביומי{fib}, וחזרה לעלייה היום.",
       breakout: "סגירה מעל קו התנגדות שנבדק כמה פעמים, ומאז המחיר נשאר מעליו. יום אחד: עסקה קצרה. יומיים: אישור.",
       bounce: "המחיר ירד עד קו התמיכה וחזר לעלות היום בנר ירוק.",
       retest: "המחיר פרץ התנגדות, חזר אליה כתמיכה חדשה, החזיק שם ועלה היום." },
-    short: { pullback: "מגמת ירידה בגרף החודשי, תיקון כלפי מעלה, וחזרה לירידה היום.",
+    short: { pullback: "מגמת ירידה בגרף החודשי, תיקון כלפי מעלה{fib}, וחזרה לירידה היום.",
       breakout: "סגירה מתחת לקו תמיכה שנבדק כמה פעמים, ומאז המחיר נשאר מתחתיו. סביר שימשיך לרדת.",
       bounce: "המחיר עלה עד קו ההתנגדות וחזר לרדת היום בנר אדום.",
-      retest: "המחיר שבר תמיכה, חזר אליה כהתנגדות חדשה, נדחה שם וירד היום." } };
+      retest: "המחיר שבר תמיכה, חזר אליה כהתנגדות חדשה, נדחה שם וירד היום.",
+      spike: "מניה חלשה, הרחק מתחת לממוצע 200, שעלתה כמה ימים ברצף, ביום שבו הרבה מניות כאלה זינקו יחד. מוכרים רק גבוה יותר, וביום המסחר הבא בלבד." } };
+  // 2.126: the same engines when the scan reads the weekly chart
+  const ENGINE_HINT_WEEK = { long: { pullback: "מגמת עלייה בגרף השבועי, תיקון{fib}, וחזרה לעלייה השבוע.",
+      breakout: "סגירה מעל קו התנגדות של השנה האחרונה שנבדק כמה פעמים. שבוע אחד: פריצה של השבוע. שבועיים: היא כבר החזיקה.",
+      bounce: "המחיר ירד עד קו התמיכה וחזר לעלות השבוע בנר שבועי ירוק.",
+      retest: "המחיר פרץ התנגדות לפני כמה שבועות, חזר אליה כתמיכה חדשה, החזיק שם ועלה השבוע." },
+    short: { pullback: "מגמת ירידה בגרף השבועי, תיקון כלפי מעלה{fib}, וחזרה לירידה השבוע.",
+      breakout: "סגירה מתחת לקו תמיכה של השנה האחרונה שנבדק כמה פעמים. שבוע אחד: שבירה של השבוע. שבועיים: היא כבר החזיקה.",
+      bounce: "המחיר עלה עד קו ההתנגדות וחזר לרדת השבוע בנר שבועי אדום.",
+      retest: "המחיר שבר תמיכה לפני כמה שבועות, חזר אליה כהתנגדות חדשה, נדחה שם וירד השבוע.",
+      spike: ENGINE_HINT.short.spike + " המנוע הזה קורא נרות יומיים גם כשהסריקה שבועית: כך הוא נבדק, ועל נרות שבועיים הוא חלש." } };
+  // 2.127: the correction's limit, when his condition of it is on (``before``: over the list of a scan from before it)
+  const engineHint = (side, e, week, before) => (((week ? ENGINE_HINT_WEEK : ENGINE_HINT)[side] || {})[e] || "")
+    .replace("{fib}", !before && myRules(side).some((r) => r.id === "fib" && r.active !== false) ? " בתוך הטווח של פיבונאצ'י" : "");
   // 2.82, user 2026-12-17: "the little helper - every line, detailed and specific, not general". What each engine
   // setting does to the scan: what it measures, and what a higher or a lower number changes. The 🙋 shows it with the
   // row's current value and its default.
@@ -4398,12 +4874,45 @@
     "retest.away_pct": "אחרי הפריצה המחיר צריך להתרחק לפחות כך מהקו לפני שחזר אליו. בלי זה זו לא \"פריצה וחזרה\", אלא מחיר שמדשדש על הקו.",
     "retest.max_away_pct": "כמה המחיר כבר התרחק מהקו עד הסגירה של היום. מעבר לזה מאוחר להיכנס: הסטופ רחוק מדי.",
   };
-  function paramSay(e, p, val, side) {
+  // 2.126: the same rows on weekly candles, and the rows of the engine that sells a jump
+  const PARAM_MORE_WEEK = {
+    stop_atr: "הסטופ יושב מעבר לקו: בלונג מתחת לנקודה הנמוכה מאז הקו, בשורט מעל הגבוהה, ועוד המרווח הזה. ATR כאן הוא התנודה השבועית הממוצעת של המניה, בערך פי שניים מהיומית. מספר גבוה יותר = סטופ רחוק יותר: פחות עסקאות נעצרות ברעש של שבוע רגיל, אבל קונים פחות מניות על אותו סיכון בכסף. 0 = הסטופ בדיוק על הנקודה.",
+    "breakout.lookback": "הקו הוא השיא הגבוה ביותר בתקופה הזו (בשורט: השפל הנמוך ביותר, שהוא קו התמיכה). 52 שבועות = שנה. בבדיקה על 17 שנה, קווים של 12 עד 60 שבועות נתנו בערך אותה תוצאה.",
+    "breakout.line_age": "השיא צריך להיות ישן לפחות כמספר הזה של שבועות לפני הפריצה. כך לא נחשבת \"פריצה\" מעל שיא של השבוע שעבר. גבוה יותר = רק קווים ותיקים.",
+    "breakout.min_touches": "כמה פעמים המחיר הגיע לקו ונדחה ממנו לפני הפריצה. נגיעות נספרות כנפרדות רק אם יש ביניהן יותר משבוע, והשבוע שלפני הפריצה לא נספר (הוא העלייה אל הקו). 1 = כל שיא. 2 = התנגדות שנבדקה פעמיים. גבוה יותר = פחות פריצות, של קווים חזקים יותר.",
+    "breakout.touch_pct": "כמה קרוב לקו צריך להגיע השיא של שבוע כדי שייחשב נגיעה. 3% = בקו של 100, שבוע עם שיא של 97 ומעלה נספר. גבוה יותר = יותר שבועות נספרים כנגיעות, ויותר מניות עוברות את \"כמה נגיעות\".",
+    "breakout.breakout_days": "כמה שבועות מותר שהמחיר כבר סוגר מעבר לקו. 1 = רק מניות שפרצו השבוע. 2 = גם פריצה של השבוע שעבר שעדיין מחזיקה. בכרטיס של כל מניה כתוב כמה שבועות היא כבר מעבר לקו.",
+    "breakout.min_beyond_pct": "הסגירה צריכה להיות לפחות כך מעל הקו (בשורט: מתחתיו). 0 = כל סגירה מעבר לקו. גבוה יותר = רק פריצות ברורות.",
+    "breakout.volume_x": "המחזור בשבוע הפריצה חלקי הממוצע של 20 השבועות שלפניו. שבוע שעוד לא נגמר נמדד לפי הקצב שלו עד עכשיו. 1.2 = לפחות 20% יותר מהרגיל. 1 = בלי דרישה. גבוה יותר = רק פריצות עם הרבה קונים (בשורט: מוכרים), ופחות תוצאות.",
+    "bounce.lookback": "קו התמיכה הוא השפל הנמוך ביותר בתקופה הזו (בשורט: השיא, שהוא קו ההתנגדות). 12 שבועות = כ-3 חודשים. ארוכה = קו משמעותי יותר. קצרה = יותר מניות, על קווים קטנים.",
+    "bounce.min_touches": "כמה פעמים המחיר כבר ירד לקו וחזר לעלות (בשורט: עלה לקו וחזר לרדת). נגיעות נספרות כנפרדות רק אם יש ביניהן יותר משבוע. 2 = תמיכה שהחזיקה פעמיים. גבוה יותר = פחות מניות, על תמיכות חזקות יותר.",
+    "bounce.touch_pct": "כמה קרוב לקו צריך לרדת השפל של שבוע כדי שייחשב נגיעה (בשורט: לעלות השיא). 4% = בקו של 100, שפל של 104 ומטה נספר. גבוה יותר = יותר שבועות נספרים כנגיעות.",
+    "bounce.max_away_pct": "כמה המחיר כבר התרחק מהקו עד הסגירה האחרונה. מעבר לזה המניה לא נכנסת: הסטופ, שיושב מעבר לקו, רחוק מדי, ומאוחר להיכנס.",
+    "retest.line_age": "השיא צריך להיות ישן לפחות כמספר הזה של שבועות לפני הפריצה, כדי שזה יהיה קו אמיתי.",
+    "retest.retest_from": "הפריצה עצמה הייתה לפחות כך הרבה שבועות לפני השבוע הזה. כך יש למחיר זמן להתרחק מהקו ולחזור אליו. נמוך יותר = גם חזרות מהירות מאוד.",
+    "retest.max_away_pct": "כמה המחיר כבר התרחק מהקו עד הסגירה האחרונה. מעבר לזה מאוחר להיכנס: הסטופ רחוק מדי.",
+  };
+  const PARAM_MORE_SPIKE = {
+    up_days: "כמה סגירות ברצף, כל אחת גבוהה מזו שלפניה. זה הזינוק עצמו. בבדיקה על 17 שנה: יום או יומיים לא נתנו כלום, 3 נתנו מעט, ו-4 ומעלה עבדו. גבוה יותר = פחות מניות.",
+    under200_pct: "כמה אחוזים הסגירה מתחת לממוצע של 200 ימים. זה מה שהופך את המניה לחלשה: היא זינקה, אבל עדיין הרחק מתחת לממוצע הארוך. 0 = כל מניה שמתחת לממוצע. גבוה יותר = רק מניות חלשות מאוד.",
+    min_atr_pct: "התנודה היומית הרגילה של המניה (ATR של 14 ימים), באחוזים מהמחיר. מניה שכמעט לא זזה לא מגיעה למחיר המכירה, והרווח בה קטן מהעלויות.",
+    min_turn_musd: "כמה כסף מחליף ידיים במניה ביום, בממוצע של 20 ימים. מניה שנסחרת הרבה קל יותר להשאיל ולמכור בחסר, והמחיר בפועל קרוב יותר למחיר שכתוב.",
+    min_share_pct: "החלק החשוב ביותר: כמה מהמניות הסחירות בארה״ב עומדות היום בכל התנאים שלמעלה. רק כשהרבה מניות חלשות מזנקות יחד יש עסקאות באותו יום. בבדיקה, אותן פקודות בימים אחרים נתנו בערך אפס. היו 14 ימים כאלה ב-2025 ו-30 ב-2026. 0 = כל יום.",
+    limit_atr: "כמה מעל הסגירה שמים את פקודת המכירה, ביחידות של התנודה היומית הרגילה. 0.75 = שלושה רבעים ממנה. גבוה יותר = מחיר טוב יותר, ופחות עסקאות: ב-0.75 בערך אחת מכל שש מניות מגיעה לשם. הפקודה תקפה ליום המסחר הבא בלבד.",
+    stop_atr: "כמה מעל מחיר המכירה שמים את הסטופ, ביחידות של התנודה היומית הרגילה. 1.5 = פעם וחצי. נמוך יותר = יותר עסקאות נעצרות לפני שהמניה חוזרת לרדת.",
+    exit_ma: "אין יעד במנוע הזה. בערב הראשון שבו המניה נסגרת מתחת לממוצע של כך הרבה ימים, קונים בחזרה בפתיחה של מחר. 5 = יציאה מהירה, בממוצע אחרי 4 עד 5 ימים.",
+    max_days: "אם המניה לא נסגרה מתחת לממוצע עד אז, קונים בחזרה בסגירה של היום האחרון.",
+    max_risk_pct: "המרחק ממחיר המכירה לסטופ, באחוזים. מניה שהסטופ שלה רחוק יותר מזה לא מקבלת תוכנית.",
+  };
+  // the engine that sells a jump has words of its own: nothing to turn over for the short side
+  const engLabel = (e, text, side) => (e === "spike" ? text : sideLabel(text, side));
+  function paramSay(e, p, val, side, week) {
     side = side === "short" ? "short" : "long";
-    const more = PARAM_MORE[e + "." + p.key] || PARAM_MORE[p.key] || p.help || "";
+    const more = (e === "spike" ? PARAM_MORE_SPIKE[p.key] : (week && (PARAM_MORE_WEEK[e + "." + p.key] || PARAM_MORE_WEEK[p.key])) || PARAM_MORE[e + "." + p.key] || PARAM_MORE[p.key]) || p.help || "";
     const def = Number(val) === Number(p.default);
-    return sideLabel(p.label, side) + ": " + more + " עכשיו: " + val + (def ? " (ברירת המחדל)." : " (ברירת המחדל " + p.default + ").") +
-      " טווח אפשרי: " + p.min + " עד " + p.max + ". " + (ENGINE_NAME[side][e] ? "המנוע: " + ENGINE_NAME[side][e] + ". המספר הזה חל רק עליו, לא על המנוע המקביל ב" + (side === "long" ? "שורט" : "לונג") + "." : "");
+    return engLabel(e, p.label, side) + ": " + more + " עכשיו: " + val + (def ? " (ברירת המחדל)." : " (ברירת המחדל " + p.default + ").") +
+      " טווח אפשרי: " + p.min + " עד " + p.max + ". " + (ENGINE_NAME[side][e] ? "המנוע: " + ENGINE_NAME[side][e] + "." + (e === "spike" ? "" : " המספר הזה חל רק עליו, לא על המנוע המקביל ב" + (side === "long" ? "שורט" : "לונג") + "." +
+        (week === undefined ? "" : " הוא שייך לגרף ה" + (week ? "שבועי" : "יומי") + ": לגרף השני יש מספרים משלו.")) : "");
   }
   // 2.84: an engine's line on the short side reads the short way (the code has one wording, written for the long)
   const SHORT_WORDS = [["קו ההתנגדות שנפרץ", "קו התמיכה שנשבר"], ["קו ההתנגדות", "קו התמיכה"], ["קו התמיכה", "קו ההתנגדות"],
@@ -4436,6 +4945,41 @@
       "data-say": (up ? "קרובה להתנגדות: " : "קרובה לתמיכה: ") + "המחיר סגר " + fmtNum(n.gap_pct, 1) + "% " + (up ? "מתחת לשיא" : "מעל לשפל") + " של התקופה (" + fmtPrice(n.level, r.market) + "), בלי " + (up ? "פריצה" : "שבירה") + ". " + (up ? "לונג" : "שורט") + " כאן עלול להיעצר בקו ולחזור. לכן הציון הכולל שלה ירד, לא נשלחת עליה התראה, והסימולטור לא פותח עליה עסקה. את הכלל משנים בלשונית מסננים, במנוע " + ENGINE_NAME[up ? "long" : "short"].pullback + ".",
       text: n.word + " " + fmtNum(n.gap_pct, 1) + "%" });
   }
+  // 2.128, user 2026-12-24: "maybe also a warning when it collides with the trend of the market or the sector, as then it may be a false
+  // correction". The scan writes beside every trade where its market's index stands against its 200-day average (pb.mkt) and how
+  // its sector moved in three months (pb.sec). The mark is only for a correction of a long while the index is under it, the one
+  // place where the past showed a difference (rules.market_against). It marks: the list, the score and the alerts are the same
+  function mktAgainst(r) {
+    const m = ((r || {}).pb || {}).mkt;
+    return m && m.under && r.group === "long" && engineOf(r) === "pullback" ? m : null;
+  }
+  const mktNear = (m) => Math.abs(m.gap) < 0.1;                   // on the average itself: "0.0% under" would say nothing
+  const mktWhere = (m) => "המדד " + m.name + " סגר " + (mktNear(m) ? "ממש מתחת" : fmtNum(Math.abs(m.gap), 1) + "% מתחת") + " לממוצע 200 הימים שלו";
+  const MKT_PAST = "תיקוני לונג במצב כזה הצליחו פחות מאז 2021 (במניות ארה״ב: 32% לעומת 46%), אבל לא בשנים 2010 עד 2020.";
+  const MKT_ONLY = "זה סימון בלבד: הציון, הסטופ והיעד לא השתנו.";
+  function mktTag(r) {
+    const m = r.plan ? mktAgainst(r) : null;
+    return m ? h("span", { class: "tag earn mkt-chip", "data-help": "mkt-against", "data-say": "השוק נגד: " + mktWhere(m) + ". " + MKT_PAST + " " + MKT_ONLY, text: "⚠ השוק נגד" }) : null;
+  }
+  // said once above the marked stocks of a list
+  function mktCard(rows) {
+    const by = new Map();
+    for (const r of rows) { const m = r.plan ? mktAgainst(r) : null; if (m) by.set(m.name, m); }
+    if (!by.size) return null;
+    return h("div", { class: "caution-box mkt-card", "data-help": "mkt-against" }, h("b", { text: "⚠ השוק נגד: " }), ...richText([...by.values()].map(mktWhere).join(", ו") + ". תיקוני לונג במצב כזה הצליחו פחות מאז 2021 (במניות ארה״ב: 32% לעומת 46%). המניות מסומנות, והציון שלהן לא ירד."));
+  }
+  function mktNote(r) {
+    const m = r.plan ? mktAgainst(r) : null;
+    return m ? h("div", { class: "caution-box mkt-card", "data-help": "mkt-against" }, h("b", { text: "⚠ השוק נגד. " }), ...richText(mktWhere(m) + ". " + MKT_PAST + " " + MKT_ONLY)) : null;
+  }
+  // what the market and the sector are doing, beside the facts of an opened stock (information only)
+  function aroundFacts(r, fact) {
+    const b = r.pb || {}, m = b.mkt, sec = b.sec;
+    return [m ? helpOn(fact(m.name + " מול ממוצע 200", mktNear(m) ? "ממש " + (m.under ? "מתחתיו" : "מעליו") : [m.under ? "מתחת ב-" : "מעל ב-", num(fmtNum(Math.abs(m.gap), 1) + "%")]), "mkt-against")
+        : m === null && !(((S.state || {}).settings) || {}).demo_mode ? helpOn(fact("המדד מול ממוצע 200", "לא ידוע"), "mkt-against", "המדד מול ממוצע 200: בסריקה הזו לא היו נתונים של המדד, ולכן לא יודעים אם השוק נגד העסקה.") : null,
+      sec && SECTOR_LABEL[sec.id] ? helpOn(fact("הענף ב-3 חודשים", [num(fmtSigned(sec.pct, 1), sec.pct < 0 ? "neg" : "up"), h("span", { class: "muted small", text: " (" + sec.n + " מניות)" })]), "mkt-sector",
+        "הענף ב-3 חודשים: " + SECTOR_LABEL[sec.id] + ". המניה האמצעית מתוך " + sec.n + " מניות של הענף שנסרקו " + (sec.pct < 0 ? "ירדה " : "עלתה ") + fmtNum(Math.abs(sec.pct), 1) + "% ב-63 ימי המסחר האחרונים. מידע בלבד: בבדיקה על העבר, ענף יורד לבדו לא הרע את התוצאות.") : null];
+  }
   // what the overall score of one stock is made of, part by part, in words
   function scoreSay(r) {
     const o = r.overall || {};
@@ -4453,19 +4997,24 @@
   function chipSay(r, g, text) {
     const b = r.pb || {}, e = engineOf(r);
     const name = (ENGINE_NAME[g] || {})[e] || e;
-    if (g === "base") return text + ": המניה זזה הצידה בטווח מחירים כבר " + (b.days || "") + " ימים. זו רשימת מעקב, בלי עסקה.";
-    if (e === "pullback") return text + ": " + (b.state === "rebound" ? "התיקון נגמר והיום המחיר חזר בכיוון המגמה, ולכן יש תוכנית עסקה." : "המניה עדיין בתיקון. עוד אין עסקה; היא תהיה כשהמחיר יחזור בכיוון המגמה.") + " המנוע: " + name + ".";
+    const week = isWeek(r), now = week ? "השבוע" : "היום";
+    const running = week ? " הנר של השבוע עוד לא נסגר עד סוף השבוע, ולכן האיתות יכול להשתנות עד אז." : "";
+    if (g === "base") return text + ": המניה זזה הצידה בטווח מחירים כבר " + (b.days || "") + " " + unitsOf(week) + ". זו רשימת מעקב, בלי עסקה.";
+    if (e === "spike") return text + ": המנוע " + name + " מצא אותה. היא עלתה " + b.up_days + " ימים ברצף (" + fmtSigned(b.up_pct) + "), ועדיין " + fmtNum(b.under200_pct, 1) + "% מתחת לממוצע של 200 ימים. היום הרבה מניות חלשות כאלה זינקו יחד. מוכרים בחסר רק אם המחיר עולה עוד, למחיר המכירה שבתוכנית, וביום המסחר הבא בלבד.";
+    if (e === "pullback") return text + ": " + (b.state === "rebound" ? "התיקון נגמר ו" + (week ? "השבוע" : "היום") + " המחיר חזר בכיוון המגמה, ולכן יש תוכנית עסקה." + running : "המניה עדיין בתיקון. עוד אין עסקה; היא תהיה כשהמחיר יחזור בכיוון המגמה.") + " המנוע: " + name + ".";
     const line = b.level !== undefined && b.level !== null ? " הקו: " + fmtPrice(b.level, r.market) + "." : "";
-    if (e === "breakout") return text + ": המנוע " + name + " מצא אותה. " + (g === "long" ? "המחיר סגר מעל קו ההתנגדות" : "המחיר סגר מתחת לקו התמיכה") + (b.days_above ? " וזה היום ה-" + b.days_above + " מעבר לקו" : "") + "." + line + (b.beyond_pct !== undefined && b.beyond_pct !== null ? " הסגירה רחוקה מהקו " + fmtNum(b.beyond_pct, 1) + "%." : "") + " יום אחד = עסקה קצרה, יומיים ומעלה = פריצה עם אישור.";
-    if (e === "bounce") return text + ": המנוע " + name + " מצא אותה. " + (g === "long" ? "המחיר ירד עד קו התמיכה וחזר לעלות היום." : "המחיר עלה עד קו ההתנגדות וחזר לרדת היום.") + line;
-    return text + ": המנוע " + name + " מצא אותה. " + (g === "long" ? "המחיר פרץ התנגדות" : "המחיר שבר תמיכה") + (b.break_date ? " ב-" + fmtDate(b.break_date) : "") + ", חזר לקו, " + (g === "long" ? "החזיק מעליו ועלה היום." : "נדחה ממנו וירד היום.") + line;
+    if (e === "breakout") return text + ": המנוע " + name + " מצא אותה. " + (g === "long" ? "המחיר סגר מעל קו ההתנגדות" : "המחיר סגר מתחת לקו התמיכה") + (b.days_above ? " וזה " + (week ? "השבוע" : "היום") + " ה-" + b.days_above + " מעבר לקו" : "") + "." + line + (b.beyond_pct !== undefined && b.beyond_pct !== null ? " הסגירה רחוקה מהקו " + fmtNum(b.beyond_pct, 1) + "%." : "") + (week ? running : " יום אחד = עסקה קצרה, יומיים ומעלה = פריצה עם אישור.");
+    if (e === "bounce") return text + ": המנוע " + name + " מצא אותה. " + (g === "long" ? "המחיר ירד עד קו התמיכה וחזר לעלות " + now + "." : "המחיר עלה עד קו ההתנגדות וחזר לרדת " + now + ".") + line + running;
+    return text + ": המנוע " + name + " מצא אותה. " + (g === "long" ? "המחיר פרץ התנגדות" : "המחיר שבר תמיכה") + (b.break_date ? " ב-" + fmtDate(b.break_date) : "") + ", חזר לקו, " + (g === "long" ? "החזיק מעליו ועלה " + now + "." : "נדחה ממנו וירד " + now + ".") + line + running;
   }
   function planSay(r, g, which) {
     const p = r.plan || {}, m = r.market, sh = g === "short";
+    if (sellsHigher(p) && which === "entry") return "מכירה בחסר ב-" + fmtPrice(p.limit, m) + " או יותר, " + fmtNum(p.over_pct, 1) + "% מעל הסגירה האחרונה (" + fmtPrice(p.entry, m) + "). הפקודה תקפה ליום המסחר הבא בלבד. אם המחיר לא מגיע לשם, אין עסקה.";
+    if (sellsHigher(p) && which === "stop") return "סטופ: " + fmtPrice(p.stop, m) + ", " + fmtNum(p.risk_pct, 1) + "% מעל מחיר המכירה. אם המחיר עולה לשם, קונים בחזרה בהפסד של בערך 1R.";
     if (which === "entry") return (sh ? "מכירה בחסר: " : "כניסה: ") + fmtPrice(p.entry, m) + ". זה מחיר הסגירה האחרון. הפקודה: " + (sh ? "מכירה בחסר בלימיט, לא מתחת ל-" : "קנייה בלימיט, לא מעל ") + fmtPrice(p.limit || p.entry, m) + (p.valid_days ? ", תקפה " + p.valid_days + " ימי מסחר. אם המחיר לא מגיע אליה, העסקה לא מתבצעת." : ".");
     if (which === "stop") return "סטופ: " + fmtPrice(p.stop, m) + ". אם המחיר " + (sh ? "עולה" : "יורד") + " לשם, יוצאים בהפסד של בערך 1R." + (engineOf(r) !== "pullback" ? " במנוע הזה הסטופ יושב מעבר לקו, במרחק שנקבע ב\"מרווח הסטופ\" בהגדרות המנוע." : "");
-    if (which === "target") return p.exit_ma ? "יציאה: אין יעד קבוע. יוצאים בפתיחה שאחרי סגירה " + (sh ? "מעל" : "מתחת ל") + "ממוצע " + p.exit_ma + " ימים." : "יעד: " + fmtPrice(p.target, m) + ". אם המחיר " + (sh ? "יורד" : "עולה") + " לשם, יוצאים ברווח" + (p.reward_r ? " של פי " + p.reward_r + " מהסיכון (" + p.reward_r + "R)" : "") + "." + (p.reward_pct !== undefined && p.reward_pct !== null ? " זה " + fmtNum(p.reward_pct, 1) + "% מהכניסה." : "");
-    return "סיכון: " + fmtNum(p.risk_pct, 1) + "% = המרחק מהכניסה לסטופ, באחוזים ממחיר המניה." + (p.size_pct !== undefined && p.size_pct !== null ? " לפי הסיכון לעסקה שבהגדרות שלך, העסקה הזו היא בערך " + fmtNum(p.size_pct, 0) + "% מהחשבון." : "") + " עסקה שבה הסיכון גבוה מ\"סיכון מקסימלי לעסקה\" לא מופיעה בכלל.";
+    if (which === "target") return p.exit_ma ? "יציאה: אין יעד קבוע. יוצאים בפתיחה שאחרי סגירה " + (sh ? "מתחת לממוצע" : "מעל הממוצע") + " של " + p.exit_ma + " ימים." : "יעד: " + fmtPrice(p.target, m) + ". אם המחיר " + (sh ? "יורד" : "עולה") + " לשם, יוצאים ברווח" + (p.reward_r ? " של פי " + p.reward_r + " מהסיכון (" + p.reward_r + "R)" : "") + "." + (p.reward_pct !== undefined && p.reward_pct !== null ? " זה " + fmtNum(p.reward_pct, 1) + "% מהכניסה." : "");
+    return "סיכון: " + fmtNum(p.risk_pct, 1) + "% = המרחק " + (sellsHigher(p) ? "ממחיר המכירה" : "מהכניסה") + " לסטופ, באחוזים ממחיר המניה." + (p.size_pct !== undefined && p.size_pct !== null ? " לפי הסיכון לעסקה שבהגדרות שלך, העסקה הזו היא בערך " + fmtNum(p.size_pct, 0) + "% מהחשבון." : "") + " עסקה שבה הסיכון גבוה מ\"סיכון מקסימלי לעסקה\" לא מופיעה בכלל.";
   }
   const BASE_PARTS = [["top", "דשדוש ליד התקרה (עד 5% מהשיא)"], ["mid", "דשדוש באמצע הטווח"], ["floor", "דשדוש ליד הרצפה (עד 5% מהשפל)"]];
   const engineOf = (r) => r.engine || "pullback";
@@ -4481,10 +5030,12 @@
     const e = ((S.state || {}).settings || {}).engines || {};
     return market === "TA" ? (e.min_cap_ta_mils === undefined ? 1000 : e.min_cap_ta_mils) * 1e6 : (e.min_cap_us_musd === undefined ? 2000 : e.min_cap_us_musd) * 1e6;
   }
-  function daysWord(n) { return !n ? "" : n === 1 ? "יום אחד מעבר לקו" : n + " ימים מעבר לקו"; }
+  function daysWord(n, week) { return !n ? "" : (n === 1 ? (week ? "שבוע אחד" : "יום אחד") : n + " " + unitsOf(week)) + " מעבר לקו"; }
   function engineDays(r) {
     const b = r.pb || {};
+    if (engineOf(r) === "breakout" && isWeek(r)) return h("div", { class: "small" + (b.days_above === 1 ? " up" : "") }, daysWord(b.days_above, true));
     if (engineOf(r) === "breakout") return h("div", { class: "small" + (b.days_above === 1 ? " up" : "") }, daysWord(b.days_above), b.days_above === 1 ? " (עסקה קצרה)" : b.days_above === 2 ? " (אישור)" : "");
+    if (engineOf(r) === "spike") return h("div", { class: "small" }, num(fmtSigned(b.up_pct)), " ב-" + b.up_days + " ימים");
     if (engineOf(r) === "retest" && b.break_date) return h("div", { class: "muted small" }, (r.group === "short" ? "נשבר ב-" : "נפרץ ב-"), num(fmtDate(b.break_date, true)));
     return null;
   }
@@ -4511,7 +5062,7 @@
   function resView() { try { return localStorage.getItem("yt_res_view") || "cards"; } catch (e) { return "cards"; } }
   function setResView(v) { try { localStorage.setItem("yt_res_view", v); } catch (e) { /* this window only */ } }
   function pbState() {
-    const side = () => ({ state: "rebound", month: "any", rebound: { big: true, engulf: true, two_small: true }, doji: false, minDays: 2, maxDepth: 10, kept: false });
+    const side = () => ({ state: "rebound", month: "any", rebound: { big: true, engulf: true, two_small: true, swallow: false }, swallowVol: 1, doji: false, minDays: 2, maxDepth: 0, kept: false });      // 2.127: no limit in percent
     // 2.75: the filters he left last time (they were forgotten on every reload before)
     if (!S.pf) { const kept = ((S.state && S.state.settings && S.state.settings.ui) || {}).pb_screen; S.pf = kept ? JSON.parse(JSON.stringify(kept)) : {}; S.pfSaved = kept ? JSON.stringify(S.pf) : null; }
     S.pf = S.pf || {};
@@ -4527,7 +5078,7 @@
     // 2.79: which engines to show together (a search by several filters at once), a big companies' floor, and a
     // breakout's days above its line
     if (!P.engines) P.engines = { pullback: true, breakout: true, bounce: true, retest: true };
-    for (const e of ENGINE_ORDER) if (P.engines[e] === undefined) P.engines[e] = true;
+    for (const e of enginesOf("short")) if (P.engines[e] === undefined) P.engines[e] = true;
     if (P.bigOnly === undefined) P.bigOnly = true;
     if (P.daysAbove === undefined) P.daysAbove = 3;
     return P;
@@ -4543,36 +5094,45 @@
     }
     return true;
   }
+  // 2.126: a row of the weekly chart carries its own trend; the choice between the three monthly readings is of the daily scan
+  const trendPass = (r, Q, minMonths) => (isWeek(r) ? Q.month === "off" || !!(r.pb || {}).trend : monthPass(Q, (r.pb || {}).monthly || {}, minMonths));
+  // the screen keeps the length of a sideways stretch in days (21, 42, 63, 126): in the candles of the row
+  const spanOf = (r, days) => (isWeek(r) ? Math.max(1, Math.round(days * 52 / 252)) : days);
   function monthPass(Q, mo, minMonths) {
     if (Q.month === "any") return ["green", "closes", "hhhl"].some((k) => (mo[k] || 0) >= minMonths);
     if (Q.month !== "off" && (mo[Q.month] || 0) < minMonths) return false;
     return true;
   }
+  // 2.127: a scan of before held every correction to 10%: its list stays as it was, until the next scan
+  const heldTo10 = (r) => { const info = ((S.run || {}).summary || {}).pullback; return !!info && !info.fib && !r.origin_check; };
   function pbPass(r, P, minMonths) {
     if (!pbCommonPass(r, P)) return false;
     const b = r.pb || {};
     if (r.group === "base") {
       const Q = P.base;
-      if ((b.days || 0) < Q.minDays) return false;
+      if ((b.days || 0) < spanOf(r, Q.minDays)) return false;
       if (Q.maxDepth && (b.depth_pct === null || b.depth_pct === undefined || b.depth_pct > Q.maxDepth)) return false;
       return true;
     }
     if (!P.engines[engineOf(r)]) return false;
+    if (engineOf(r) === "spike") return true;     // 2.126: measured with its own rules alone
     if (engineOf(r) !== "pullback") {             // 2.79: the other engines have their own reading
       if (engineOf(r) === "breakout" && (b.days_above || 0) > P.daysAbove) return false;
-      if (r.group === "short" && !monthPass(P.short, b.monthly || {}, minMonths)) return false;   // 2.96: a short of any engine, on a monthly downtrend
+      if (r.group === "short" && !trendPass(r, P.short, minMonths)) return false;   // 2.96: a short of any engine, on a monthly downtrend (2.126: a weekly one)
       if (!P.ruleFails && hardFails(b).length) return false;
       return true;
     }
-    const Q = P[r.group || "long"] || P.long, mo = b.monthly || {};      // rows of 2.16-2.17 have no group: long
+    const Q = P[r.group || "long"] || P.long;      // rows of 2.16-2.17 have no group: long
     if (Q.state === "rebound" && b.state !== "rebound") return false;
     if (Q.state === "correcting" && b.state !== "correcting") return false;
     if (Q.state === "early" && !(b.state === "correcting" && b.early)) return false;
-    if (!monthPass(Q, mo, minMonths)) return false;
-    if (b.state === "rebound" && !(b.rebound || []).some((k) => Q.rebound[k])) return false;
+    if (!trendPass(r, Q, minMonths)) return false;
+    if (b.state === "rebound" && !(b.rebound || []).some((k) => Q.rebound[k])
+      && !(Q.rebound.swallow && (b.swallow || 0) >= (Q.swallowVol || 1))) return false;
     if (Q.doji && !b.doji) return false;
     if (Q.minDays > 1 && (b.down_days || 0) < Q.minDays) return false;
-    if (Q.maxDepth && (b.depth_pct === null || b.depth_pct === undefined || b.depth_pct > Q.maxDepth)) return false;
+    const deepest = Q.maxDepth || (heldTo10(r) ? 10 : 0);
+    if (deepest && (b.depth_pct === null || b.depth_pct === undefined || b.depth_pct > deepest)) return false;
     if (Q.kept && !(b.erased_pct !== null && b.erased_pct !== undefined && b.erased_pct < 100)) return false;
     if (!P.ruleFails && hardFails(b).length) return false;     // misses one of the person's improvements
     return true;
@@ -4590,14 +5150,16 @@
   }
   function pbResults(rows, sum) {
     const info = sum.pullback || {}, minMonths = info.months || 3;
+    const week = sum.frame === "week";                  // 2.126: the chart this scan read
     const P = pbState();
     pbKeep(minMonths);
     let g = P.group;
     const box = (checked, text, on) => { const i = h("input", { type: "checkbox", checked: checked }); i.addEventListener("change", () => { on(i.checked); renderResults(); }); return h("label", { class: "small" }, i, " " + text); };
     const sel = (opts, value, on) => { const e = h("select", {}, opts.map(([v, l]) => h("option", { value: v, text: l, selected: String(v) === String(value) }))); e.addEventListener("change", () => { on(e.value); renderResults(); }); return e; };
     const lq = info.liquidity || {};
-    const fmRows = rows.filter((r) => r.group === "formula");
-    const groupsHere = PB_GROUPS.concat(fmRows.length || (sum.formulas || []).length ? [["formula", "איתותי הנוסחאות של מנוע הגילוי"]] : []);
+    const fmOff = week && weeklyScan() && !S.viewing;    // 2.128: a weekly scan of a version before still carried the formulas' daily signals
+    const fmRows = fmOff ? [] : rows.filter((r) => r.group === "formula");
+    const groupsHere = PB_GROUPS.concat(!fmOff && (fmRows.length || (sum.formulas || []).length) ? [["formula", "איתותי הנוסחאות של מנוע הגילוי"]] : []);
     if (g === "formula" && groupsHere.length === PB_GROUPS.length) { P.group = "long"; g = "long"; }
     const counts = Object.fromEntries(groupsHere.map(([k]) => [k, k === "formula" ? fmRows.length : rows.filter((r) => (r.group || "long") === k && pbPass(r, P, minMonths)).length]));
     const SHORT_NAMES = { long: "קנייה", short: "שורט", base: "דשדוש", formula: "נוסחאות" };
@@ -4617,14 +5179,14 @@
       box(P.bigOnly, "רק חברות גדולות: שווי שוק מעל $" + fmtBig(floorUs * 1e6) + " בארה״ב / ₪" + fmtBig(floorTa * 1e6) + " בת״א (משנים בהגדרות)", (v) => { P.bigOnly = v; }),
       h("label", { class: "small" }, "שווי שוק מעל ", capIn, " מיליון $"),
       box(P.newsOnly, "רק מניות עם חדשות טובות ב-" + ((S.news || {}).days || 7) + " הימים האחרונים (ארה״ב)", (v) => { P.newsOnly = v; }),
-      allActiveRules().length ? box(P.ruleFails, "הצג גם מניות שלא עוברות את המסננים שלי (" + allActiveRules().map((r) => r.label).join(", ") + ")", (v) => { P.ruleFails = v; }) : null,
+      allActiveRules().length ? box(P.ruleFails, "הצג גם מניות שלא עוברות את האסטרטגיה והמסננים שלי", (v) => { P.ruleFails = v; }) : null,
       box(P.liquid, "נזילות: מחזור יומי של $" + fmtBig(lq.min_turnover_us || 4000000) + " בארה״ב / ₪" + fmtBig(lq.min_turnover_ta || 400000) + " בת״א לפחות", (v) => { P.liquid = v; }),
       h("label", { class: "small" }, "גרפים: ", modeSwitch(chartMode(), (m) => { setChartMode(m); renderResults(); })));
     let groupBox;
     if (g === "base") {
       const Q = P.base;
       groupBox = h("div", {},
-        h("p", { class: "hint", text: "מניות שזזות הצידה יותר מחודש: השיא הגבוה ביותר של השנה האחרונה נקבע לפני חודש לפחות ושום יום לא עבר אותו מאז, והשפל הנמוך ביותר מאז היה בחצי הראשון של התקופה, כלומר בחצי השני המניה לא עשתה שפל חדש ולא ממשיכה לרדת. בלי הגבלת עומק. רק מניות נזילות נשמרות בקבוצה הזו." }),
+        h("p", { class: "hint", text: "מניות שזזות הצידה יותר מחודש: השיא הגבוה ביותר של השנה האחרונה נקבע לפני חודש לפחות ושום " + unitsOf(week, true) + " לא עבר אותו מאז, והשפל הנמוך ביותר מאז היה בחצי הראשון של התקופה, כלומר בחצי השני המניה לא עשתה שפל חדש ולא ממשיכה לרדת. בלי הגבלת עומק. רק מניות נזילות נשמרות בקבוצה הזו." }),
         h("div", { class: "fields" },
           h("label", {}, "אורך הדשדוש, לפחות: ", sel([[21, "חודש"], [42, "חודשיים"], [63, "3 חודשים"], [126, "חצי שנה"]], Q.minDays, (v) => { Q.minDays = +v; })),
           h("label", {}, "עומק, עד: ", sel([[0, "בלי הגבלה"], [10, "10%"], [20, "20%"], [30, "30%"], [50, "50%"]], Q.maxDepth, (v) => { Q.maxDepth = +v; }))));
@@ -4632,27 +5194,39 @@
       const Q = P[g], up = g === "long";
       const engBox = h("div", { class: "engpick" },
         h("p", { class: "small" }, h("b", { text: "מנועים להצגה ביחד: " }), h("span", { class: "muted", text: "אפשר לסמן כמה מנועים, והתוצאות יחולקו לפי המנוע שמצא כל מניה." })),
-        h("div", { class: "actions" }, ...ENGINE_ORDER.map((e) => box(P.engines[e], ENGINE_NAME[g][e], (v) => { P.engines[e] = v; }))),
-        P.engines.breakout ? h("label", { class: "small" }, (up ? "פריצה: " : "שבירה: ") + "ימים מעבר לקו, עד ",
-          sel([[1, "יום אחד (עסקה קצרה)"], [2, "יומיים (אישור)"], [3, "3 ימים"]], P.daysAbove, (v) => { P.daysAbove = +v; })) : null);
+        h("div", { class: "actions" }, ...enginesOf(g).filter((e) => e !== "spike" || sum.spike).map((e) => box(P.engines[e], ENGINE_NAME[g][e], (v) => { P.engines[e] = v; }))),
+        P.engines.breakout ? h("label", { class: "small" }, (up ? "פריצה: " : "שבירה: ") + unitsOf(week) + " מעבר לקו, עד ",
+          sel(week ? [[1, "שבוע אחד"], [2, "שבועיים"], [3, "3 שבועות"]] : [[1, "יום אחד (עסקה קצרה)"], [2, "יומיים (אישור)"], [3, "3 ימים"]], P.daysAbove, (v) => { P.daysAbove = +v; })) : null);
       groupBox = h("div", {}, engBox,
         h("h4", { class: "small", text: "המסננים של המנוע \"תיקון וחזרה\"" }),
-        h("p", { class: "hint", text: up
-          ? "מגמת עלייה בגרף החודשי, תיקון כלפי מטה בגרף היומי, וחזרה לעלייה היום."
-          : "ההפך המדויק: מגמת ירידה בגרף החודשי, תיקון כלפי מעלה בגרף היומי, והיום חזרה למטה בנר אדום חזק, בנר אדום בולע או בשני נרות אדומים. עסקת שורט: מכירה בחסר, סטופ מעל שיא התיקון, יעד 1:1. בשורט ההפסד יכול לגדול גם מעבר לסטופ בפער פתיחה, וצריך חשבון שמאפשר מכירה בחסר." }),
+        // 2.119: what his strategy already asks of a stock before this screen's filters
+        myRules(g).some((r) => r.active !== false && r.kind !== "exit") && !P.ruleFails
+          ? h("div", { class: "small" }, h("b", { text: "האסטרטגיה שלך כבר דורשת:" }), h("ul", { class: "truth" }, ...myRules(g).filter((r) => r.active !== false && r.kind !== "exit").map((r) => h("li", { text: r.label }))),
+            h("span", { class: "muted", text: "משנים ב\"מסננים\", במנוע תיקון וחזרה. החלון הזה מסנן רק את התצוגה." })) : null,
+        h("p", { class: "hint", text: (up
+          ? (week ? "מגמת עלייה בגרף השבועי, תיקון כלפי מטה של שבועות, וחזרה לעלייה השבוע." : "מגמת עלייה בגרף החודשי, תיקון כלפי מטה בגרף היומי, וחזרה לעלייה היום.")
+          : "ההפך המדויק: " + (week ? "מגמת ירידה בגרף השבועי, תיקון כלפי מעלה של שבועות, והשבוע" : "מגמת ירידה בגרף החודשי, תיקון כלפי מעלה בגרף היומי, והיום") +
+            " חזרה למטה בנר אדום חזק, בנר אדום בולע או בשני נרות אדומים. עסקת שורט: מכירה בחסר, סטופ מעל שיא התיקון, יעד 1:1. בשורט ההפסד יכול לגדול גם מעבר לסטופ בפער פתיחה, וצריך חשבון שמאפשר מכירה בחסר.") }),
         h("div", { class: "fields" },
-          h("label", {}, "1. " + (up ? "מגמת עלייה" : "מגמת ירידה") + " בגרף החודשי: ", sel(PB_MONTH[g], Q.month, (v) => { Q.month = v; })),
-          h("label", {}, "2. מצב: ", sel([["rebound", up ? "חזרה לעלייה היום (קנייה)" : "חזרה לירידה היום (שורט)"], ["early", "בתחילת תיקון: התחיל ביומיים האחרונים"], ["correcting", "באמצע תיקון (כל אורך)"], ["all", "הכל"]], Q.state, (v) => { Q.state = v; })),
-          h("label", {}, "ימי תיקון, לפחות: ", sel([1, 2, 3, 4, 5].map((n) => [n, String(n)]), Q.minDays, (v) => { Q.minDays = +v; })),
-          h("label", {}, "עומק התיקון, עד: ", sel([[5, "5%"], [7, "7%"], [10, "10%"], [15, "15%"], [0, "בלי הגבלה"]], Q.maxDepth, (v) => { Q.maxDepth = +v; }))),
+          week ? h("label", {}, "1. " + (up ? "מגמת עלייה" : "מגמת ירידה") + " בגרף השבועי: ", sel([["any", "חובה"], ["off", "בלי תנאי"]], Q.month === "off" ? "off" : "any", (v) => { Q.month = v; }))
+            : h("label", {}, "1. " + (up ? "מגמת עלייה" : "מגמת ירידה") + " בגרף החודשי: ", sel(PB_MONTH[g], Q.month, (v) => { Q.month = v; })),
+          h("label", {}, "2. מצב: ", sel([["rebound", (up ? "חזרה לעלייה " : "חזרה לירידה ") + (week ? "השבוע" : "היום") + (up ? " (קנייה)" : " (שורט)")], ["early", "בתחילת תיקון: התחיל ב" + (week ? "שבועיים" : "יומיים") + " האחרונים"], ["correcting", "באמצע תיקון (כל אורך)"], ["all", "הכל"]], Q.state, (v) => { Q.state = v; })),
+          h("label", {}, (week ? "שבועות" : "ימי") + " תיקון, לפחות: ", sel([1, 2, 3, 4, 5].map((n) => [n, String(n)]), Q.minDays, (v) => { Q.minDays = +v; })),
+          h("label", {}, "עומק באחוזים, עד: ", sel([[0, "בלי הגבלה"], [5, "5%"], [7, "7%"], [10, "10%"], [15, "15%"]], Q.maxDepth, (v) => { Q.maxDepth = +v; }))),
+        Q.maxDepth ? h("p", { class: "hint", text: "הבחירה כאן מסתירה מהתצוגה תיקונים של יותר מ-" + Q.maxDepth + "%. את הגבול של התיקון עצמו קובע פיבונאצ'י, במסך \"מסננים\"." }) : null,
         h("div", { class: "actions" }, h("span", { class: "small", text: "4. נר החזרה: " }),
           ...Object.keys(PB_REBOUND[g]).map((k) => box(Q.rebound[k], PB_REBOUND[g][k], (v) => { Q.rebound[k] = v; }))),
+        h("div", { class: "actions" },
+          box(!!Q.rebound.swallow, PB_SWALLOW[g], (v) => { Q.rebound.swallow = v; }),
+          Q.rebound.swallow ? h("label", { class: "small" }, "נפח הנר שנבלע, לפחות: ", sel(SWALLOW_VOLS, Q.swallowVol || 1, (v) => { Q.swallowVol = +v; }), h("span", { class: "muted", text: " מהממוצע של 20 ה" + unitsOf(week) + " שלפניו" })) : null),
+        Q.rebound.swallow && ["big", "engulf", "two_small"].some((k) => Q.rebound[k])
+          ? h("p", { class: "hint", text: "מוצגות גם מניות עם סוגי הנרות האחרים שסימנת. כדי לראות רק בליעה עם נפח, הסר את הסימון מהשלושה שמעל." }) : null,
         h("div", { class: "actions" },
           box(Q.doji, "3. רק תיקון שהתחיל אחרי נר דוג'י", (v) => { Q.doji = v; }),
           box(Q.kept, up ? "רק תיקון שלא מחק את כל העלייה של 3 החודשים" : "רק תיקון שלא מחק את כל הירידה של 3 החודשים", (v) => { Q.kept = v; })));
     }
     const panel = h("div", { class: "pbfilters" }, common, groupBox,
-      h("details", { class: "more" }, h("summary", { text: "מה המונחים אומרים?" }), h("p", { class: "muted small", text: "נר עם גוף גדול: גוף פי 1.5 לפחות מהממוצע של 20 הימים הקודמים, וסגירה ברבע הקיצוני של הנר. נר בולע: הגוף שלו מכסה את הנר ההפוך שלפניו. שני נרות: הראשון עם גוף קטן מהממוצע. דוג'י: גוף של 10% מהטווח או פחות. חודש נספר רק כשהוא הסתיים. שווי שוק: בת״א המספר בשקלים (המסנן ממיר לפי 3.6 ש״ח לדולר); מניה בלי נתון שווי לא עוברת את המסנן." })));
+      h("details", { class: "more" }, h("summary", { text: "מה המונחים אומרים?" }), h("p", { class: "muted small", text: (week ? "כל נר כאן הוא שבוע שלם, והשבוע הנוכחי נספר כמו שהוא עד הסגירה האחרונה. " : "") + "נר עם גוף גדול: גוף פי 1.5 לפחות מהממוצע של 20 ה" + unitsOf(week) + " הקודמים, וסגירה ברבע הקיצוני של הנר. נר בולע: הגוף שלו מכסה את הנר ההפוך שלפניו. שני נרות: הראשון עם גוף קטן מהממוצע. בליעה עם נפח: נר עם גוף גדול שהגוף שלו מכסה את הנר ההפוך שלפניו, או שני נרות שביחד מכסים אותו, כשבנר שנבלע נסחרו לפחות פי X מהממוצע של 20 ה" + unitsOf(week) + " שלפניו. דוג'י: גוף של 10% מהטווח או פחות. " + (week ? "" : "חודש נספר רק כשהוא הסתיים. ") + "שווי שוק: בת״א המספר בשקלים (המסנן ממיר לפי 3.6 ש״ח לדולר); מניה בלי נתון שווי לא עוברת את המסנן." })));
     const shown = rows.filter((r) => (r.group || "long") === g && pbPass(r, P, minMonths));
     const rank = (r) => { const b = r.pb || {}; return b.state === "rebound" || b.state === "signal" ? 0 : b.early ? 1 : 2; };
     const sc = (r) => (r.overall || {}).score || 0;
@@ -4666,13 +5240,21 @@
     const q = g === "base" ? null : liveOrder(g);
     shown.sort((a, b) => g === "base" ? (sc(b) - sc(a) || b.pb.days - a.pb.days)
       : (q.tier(a) - q.tier(b) || sc(b) - sc(a) || q.move(b) - q.move(a) || rank(a) - rank(b) || (b.turnover || 0) - (a.turnover || 0)));
-    const heads = g === "base" ? ["סימול", "אורך הדשדוש", "עומק", "עד השיא", "שווי שוק", "60 ימים"]
-      : ["סימול", "מצב", "גרף חודשי (חודשים ברצף)", "תיקון", "דוג'י", "נר החזרה", g === "long" ? "כניסה / סטופ / יעד" : "מכירה / סטופ / יעד", "שווי שוק", "60 ימים"];
+    const last60 = "60 " + unitsOf(week);
+    const heads = g === "base" ? ["סימול", "אורך הדשדוש", "עומק", "עד השיא", "שווי שוק", last60]
+      : ["סימול", "מצב", week ? "מגמה בגרף השבועי" : "גרף חודשי (חודשים ברצף)", "תיקון", "דוג'י", "נר החזרה", g === "long" ? "כניסה / סטופ / יעד" : "מכירה / סטופ / יעד", "שווי שוק", last60];
+    // 2.126: the trend cell: the weekly trend of a weekly row, the three monthly readings of a daily one
+    const trendCell = (r) => { const b = r.pb || {}, mo = b.monthly || {}, names = PB_MONTH_SHORT[g];
+      if (engineOf(r) === "spike") return h("div", { class: "small" }, num("−" + fmtNum(b.under200_pct, 1) + "%"), " מממוצע 200");
+      if (isWeek(r)) return h("div", { class: "small " + (b.trend ? "" : "muted"), text: b.trend ? (g === "long" ? "עולה" : "יורדת") : "לא ברורה" });
+      return ["green", "closes", "hhhl"].map((k) => h("div", { class: "small " + ((mo[k] || 0) >= minMonths ? "" : "muted") }, names[k] + ": ", num(String(mo[k] || 0)))); };
     const tableOf = (rowsIn) => {
-    const table = h("table", { class: "rows" }, h("thead", {}, h("tr", {}, heads.map((t) => h("th", { scope: "col", text: t })))));
+    const jump = rowsIn.length && rowsIn.every((r) => engineOf(r) === "spike");       // 2.126: read on days in a scan of weeks too
+    const names = !jump ? heads : heads.map((t) => (t === "60 שבועות" ? "60 ימים" : t.startsWith("מגמה בגרף") || t.startsWith("גרף חודשי") ? "מתחת לממוצע 200" : t === "מכירה / סטופ / יעד" ? "מכירה / סטופ / יציאה" : t));
+    const table = h("table", { class: "rows" }, h("thead", {}, h("tr", {}, names.map((t) => h("th", { scope: "col", text: t })))));
     const body = h("tbody", {});
     for (const r of rowsIn) {
-      const b = r.pb || {}, mo = b.monthly || {}, p = r.plan, key = r.symbol + ":" + g + ":" + engineOf(r);
+      const b = r.pb || {}, p = r.plan, key = r.symbol + ":" + g + ":" + engineOf(r);
       const symCell = h("td", { class: "sym" }, selBox("res", r.symbol, r.symbol), h("span", { class: "tick ltr", text: shownSymbol(r) }),
         r.market === "TA" ? h("span", { class: "tag", text: "ת״א" }) : null,
         ...(r.indices || []).map((id) => h("span", { class: "tag idx idx-" + id, text: INDEX_LABELS[id] || id })),
@@ -4681,39 +5263,37 @@
         overallBadge(r),
         hotChip(r),
         g !== "base" ? nearTag(r) : null,
+        mktTag(r),
         ...newsTags(r),
         r.name ? h("span", { class: "name", text: r.name }) : null, stockMeta(r, "block"),
         g === "base" || S.open.has(key) ? null : warnEl(r));
       let cells;
       if (g === "base") {
-        cells = [symCell, h("td", {}, num(String(b.days)), " ימי מסחר" + (b.capped ? " ויותר" : ""), h("div", { class: "muted small", text: "מאז " + fmtDate(b.top_date, true) })),
+        cells = [symCell, h("td", {}, num(String(b.days)), (isWeek(r) ? " שבועות" : " ימי מסחר") + (b.capped ? " ויותר" : ""), h("div", { class: "muted small", text: "מאז " + fmtDate(b.top_date, true) })),
           h("td", {}, num(fmtNum(b.depth_pct, 1) + "%")),
           h("td", {}, num("+" + fmtNum(b.to_top_pct, 1) + "%"), h("div", { class: "muted small" }, num(fmtPrice(b.high, r.market)))),
-          h("td", {}, num(capText(r))), h("td", { class: "c-spark" }, r.chart ? sparkline(r.chart) : null)];
+          h("td", {}, num(capText(r))), h("td", { class: "c-spark" }, sparkOf(r))];
       } else if (engineOf(r) !== "pullback") {
-        const names = PB_MONTH_SHORT[g];
-        const monthCell = ["green", "closes", "hhhl"].map((k) => h("div", { class: "small " + ((mo[k] || 0) >= minMonths ? "" : "muted") }, names[k] + ": ", num(String(mo[k] || 0))));
-        cells = [symCell, h("td", {}, h("div", { text: ENGINE_NAME[g][engineOf(r)] }), engineDays(r)), h("td", {}, monthCell),
-          h("td", {}, h("span", { class: "muted small", text: g === "long" ? (engineOf(r) === "bounce" ? "קו תמיכה " : "קו התנגדות ") : (engineOf(r) === "bounce" ? "קו התנגדות " : "קו תמיכה ") }), num(fmtPrice(b.level, r.market)),
+        const jump = engineOf(r) === "spike";
+        cells = [symCell, h("td", {}, h("div", { text: ENGINE_NAME[g][engineOf(r)] }), engineDays(r)), h("td", {}, trendCell(r)),
+          jump ? h("td", { text: "–" }) : h("td", {}, h("span", { class: "muted small", text: g === "long" ? (engineOf(r) === "bounce" ? "קו תמיכה " : "קו התנגדות ") : (engineOf(r) === "bounce" ? "קו התנגדות " : "קו תמיכה ") }), num(fmtPrice(b.level, r.market)),
             b.beyond_pct !== null && b.beyond_pct !== undefined ? h("div", { class: "muted small" }, "מרחק מהקו ", num(fmtNum(Math.abs(b.beyond_pct), 1) + "%")) : null),
           h("td", { text: "–" }), h("td", { text: "–" }),
-          h("td", { class: "c-plan" }, p ? [num(fmtPrice(p.entry, r.market)), " / ", h("span", { class: "neg num", text: fmtPrice(p.stop, r.market) }), " / ", num(fmtPrice(p.target, r.market)),
-            h("div", { class: "muted small", text: "סיכון " + fmtNum(p.risk_pct, 1) + "%" })] : h("span", { class: "muted", text: "עוד אין עסקה" })),
-          h("td", {}, num(capText(r))), h("td", { class: "c-spark" }, r.chart ? sparkline(r.chart) : null)];
+          h("td", { class: "c-plan" }, p ? [num(fmtPrice(jump ? p.limit : p.entry, r.market)), " / ", h("span", { class: "neg num", text: fmtPrice(p.stop, r.market) }), " / ", p.exit_ma ? h("span", { class: "small", text: "ממוצע " + p.exit_ma }) : num(fmtPrice(p.target, r.market)),
+            h("div", { class: "muted small", text: (jump ? "רק גבוה ב-" + fmtNum(p.over_pct, 1) + "%, רק למחרת · " : "") + "סיכון " + fmtNum(p.risk_pct, 1) + "%" })] : h("span", { class: "muted", text: "עוד אין עסקה" })),
+          h("td", {}, num(capText(r))), h("td", { class: "c-spark" }, sparkOf(r))];
       } else {
-        const names = PB_MONTH_SHORT[g];
-        const monthCell = ["green", "closes", "hhhl"].map((k) => h("div", { class: "small " + ((mo[k] || 0) >= minMonths ? "" : "muted") }, names[k] + ": ", num(String(mo[k] || 0))));
         const state = b.state === "rebound" ? (g === "long" ? "חזרה לעלייה" : "חזרה לירידה") + (b.confirmed ? " + אישור" : "")
           : b.rebound_wait ? "ממתינה לנר אישור" : b.early ? "בתחילת תיקון" : "באמצע תיקון";
-        cells = [symCell, h("td", { text: state }), h("td", {}, monthCell),
-          h("td", {}, num(String(b.down_days)), g === "long" ? " ימי ירידה" : " ימי עלייה", h("div", { class: "muted small" }, "עומק ", num(fmtNum(b.depth_pct, 1) + "%")),
-            b.fib ? h("div", { class: "small" }, fibShort(b.fib))
+        cells = [symCell, h("td", { text: state }), h("td", {}, trendCell(r)),
+          h("td", {}, num(String(b.down_days)), (isWeek(r) ? " שבועות " : " ימי ") + (g === "long" ? "ירידה" : "עלייה"), h("div", { class: "muted small" }, "עומק ", num(fmtNum(b.depth_pct, 1) + "%")),
+            fibOf(r) && fibRead(b.fib, g).tag ? h("div", { class: "small" }, fibShort(b.fib, g))
               : b.erased_pct !== null && b.erased_pct !== undefined ? h("div", { class: "muted small" + (b.erased_pct >= 100 ? " neg" : "") }, "מחק ", num(fmtNum(b.erased_pct, 0) + "%"), g === "long" ? " מהעלייה" : " מהירידה") : null),
           h("td", { text: b.doji ? "כן" : "–" }),
-          h("td", { text: (b.rebound || []).map((k) => PB_REBOUND[g][k]).join(", ") || "–" }),
+          h("td", { text: returnText(b, g) }),
           h("td", { class: "c-plan" }, p ? [num(fmtPrice(p.entry, r.market)), " / ", h("span", { class: "neg num", text: fmtPrice(p.stop, r.market) }), " / ", p.exit_ma ? h("span", { class: "small", text: "ממוצע " + p.exit_ma }) : num(fmtPrice(p.target, r.market)),
             h("div", { class: "muted small", text: "סיכון " + fmtNum(p.risk_pct, 1) + "%" })] : h("span", { class: "muted", text: "עוד אין עסקה" })),
-          h("td", {}, num(capText(r))), h("td", { class: "c-spark" }, r.chart ? sparkline(r.chart) : null)];
+          h("td", {}, num(capText(r))), h("td", { class: "c-spark" }, sparkOf(r))];
       }
       const tr = h("tr", { class: "row" + (S.open.has(key) ? " open" : ""), tabindex: "0" }, ...cells);
       const toggle = () => { if (S.open.has(key)) S.open.delete(key); else S.open.add(key); renderResults(); };
@@ -4728,26 +5308,43 @@
     const all = rows.filter((r) => (r.group || "long") === g).length;
     // 2.79: the results split by the engine that found each stock (in sideways: by where it stands in its range)
     const parts = g === "base" ? BASE_PARTS.map(([k, label]) => [label, shown.filter((r) => basePart(r) === k), ""])
-      : ENGINE_ORDER.filter((e) => P.engines[e]).map((e) => [ENGINE_NAME[g][e], shown.filter((r) => engineOf(r) === e), ENGINE_HINT[g][e]]);
-    const list = h("div", { class: "engparts" }, parts.filter(([, rs]) => rs.length).map(([label, rs, hint]) => h("div", { class: "engpart" },
+      : enginesOf(g).filter((e) => P.engines[e]).map((e) => [ENGINE_NAME[g][e], shown.filter((r) => engineOf(r) === e), engineHint(g, e, week, !info.fib), e]);
+    const list = h("div", { class: "engparts" }, parts.filter(([, rs]) => rs.length).map(([label, rs, hint, eng]) => h("div", { class: "engpart", "data-eng": eng || null },
       h("h3", { class: "enghead", "data-help": "res-engines", "data-say": label + ": " + rs.length + " מניות שהמנוע הזה מצא" + (hint ? ". " + hint : ".") + " כל מנוע מביא רשימה משלו, ומניה שכמה מנועים מצאו מופיעה בכל אחד מהם, עם ציון כולל גבוה יותר." }, label, " ", h("span", { class: "n num", text: String(rs.length) })),
       hint ? h("p", { class: "muted small", text: hint }) : null,
+      mktCard(rs),
       window.innerWidth <= 640 || resView() === "cards" ? pbCards(rs, g, minMonths) : tableOf(rs))));
     const RT = resultsSel(S.run, shown);
     const sec = h("section", { class: "tier pblist", "data-tier": g === "long" ? "1" : g === "short" ? "3" : "2" },
       h("div", { class: "listhead muted small" }, shown.length ? [RT.head, " · "] : "", num(String(shown.length)), " מתוך ", num(String(all)), " מניות בקבוצה",
         g !== "base" && shown.length > 1 ? h("span", { "data-help": "res-order", text: " · מסודרות מהטובה לחלשה: מחיר בכיוון העסקה וציון גבוה קודם, אזהרות בסוף" }) : null), RT.bar,
+      g === "short" ? spikeCard(sum, shown.some((r) => engineOf(r) === "spike")) : null,
       shown.length ? list : h("div", { class: "empty", text: "אין מניות שעונות על כל המסננים שבחרת. פתח \"סינון\" ונסה להוריד אחד מהם." +
-        (S.goneN && !S.showGone ? " חלק מהעסקאות ירדו מהרשימה כי המניה הולכת נגדן כבר יומיים (השורה שמעל)." : "") }));
+        (S.goneN && !S.showGone ? (week ? " חלק מהעסקאות ירדו מהרשימה כי המניה הולכת נגדן, או שהזמן שלהן עבר (השורה שמעל)." : " חלק מהעסקאות ירדו מהרשימה כי המניה הולכת נגדן כבר יומיים (השורה שמעל).") : "") }));
     return { tabs, panel, sec, active: pbActiveCount(P, g) };
+  }
+  // 2.126: what the engine that sells a jump saw in this scan - how broad today's jump of the weak stocks is, and why there
+  // are no trades on most days. Only when the engine is on (the scan then writes it in its summary).
+  function spikeCard(sum, listed) {
+    const s = sum.spike;
+    if (!s) return null;
+    const pct = (v) => fmtNum(v, v % 1 ? 1 : 0) + "%", n = s.trades || 0;
+    const seen = [num(fmtNum(s.share, 1) + "%"), " מהמניות הסחירות בארה״ב (", num(String(s.found)), " מתוך ", num(fmtNum(s.traded, 0)), ") הן מניות חלשות שזינקו. צריך לפחות ", num(pct(s.need)), "."];
+    const text = !s.known ? ["המנוע הזה צריך סריקה רחבה של מניות ארה״ב כדי לדעת כמה הזינוק רחב. נסרקו רק ", num(String(s.traded)), " מניות סחירות."]
+      : s.open ? [h("b", { text: "היום יום זינוק רחב. " }), ...seen, n ? [" ", n === 1 ? "יש עסקה אחת" : ["יש ", num(String(n)), " עסקאות"], " ליום המסחר הבא. כל אחת נמכרת רק אם המחיר עולה עוד, בערך אחת מכל שש."] : " אין עסקה שעומדת בכל התנאים."]
+      : [h("b", { text: "אין היום עסקאות. " }), ...seen, " ימים כאלה נדירים: 14 ב-2025 ו-30 ב-2026, ובימים אחרים אותן עסקאות נתנו בערך אפס."];
+    const go = !listed ? null : h("button", { type: "button", class: "btn small", text: "לעסקאות האלה ↓", onclick: () => {
+      const part = document.querySelector("#tab-results .engpart[data-eng=spike]");
+      if (part) part.scrollIntoView({ behavior: matchMedia("(prefers-reduced-motion: reduce)").matches ? "auto" : "smooth", block: "start" }); } });
+    return h("div", { class: "spike-card" + (s.open ? " on" : ""), "data-help": "eng-spike" }, h("div", { class: "spike-t", text: ENGINE_NAME.short.spike }), h("p", {}, ...text.flat()), go);
   }
   // How many of the correction filters differ from their starting values (shown on the "filter" button).
   function pbActiveCount(P, g) {
-    let n = (P.capMin > 0 ? 1 : 0) + (P.newsOnly ? 1 : 0) + (P.liquid ? 0 : 1) + (P.bigOnly ? 0 : 1) + ENGINE_ORDER.filter((e) => !P.engines[e]).length;
+    let n = (P.capMin > 0 ? 1 : 0) + (P.newsOnly ? 1 : 0) + (P.liquid ? 0 : 1) + (P.bigOnly ? 0 : 1) + enginesOf(g).filter((e) => !P.engines[e]).length;
     if (g === "base") return n + (P.base.minDays !== 21 ? 1 : 0) + (P.base.maxDepth ? 1 : 0);
     const Q = P[g];
-    n += (Q.month !== "any") + (Q.state !== "rebound") + (Q.minDays !== 2) + (Q.maxDepth !== 10) + (Q.doji ? 1 : 0) + (Q.kept ? 1 : 0);
-    n += Object.values(Q.rebound).some((v) => !v) ? 1 : 0;
+    n += (runWeek() ? Q.month === "off" : Q.month !== "any") + (Q.state !== "rebound") + (Q.minDays !== 2) + (Q.maxDepth ? 1 : 0) + (Q.doji ? 1 : 0) + (Q.kept ? 1 : 0);
+    n += ["big", "engulf", "two_small"].some((k) => !Q.rebound[k]) ? 1 : 0;       // 2.117: the swallow only adds stocks
     return n;
   }
   // 2.71: the signals of the discovery engine's formulas the person turned on (beside the strategy's own groups)
@@ -4759,16 +5356,16 @@
       const line = [h("span", {}, short ? "מכירה עד " : "קנייה עד ", num(fmtPrice(p.limit, r.market)))];
       if (p.exit_hold) line.push(h("span", { class: "up", text: (short ? "קנייה חזרה" : "מכירה") + " אחרי " + p.exit_hold + " ימים" }));
       else line.push(h("span", { class: "neg" }, "סטופ ", num(fmtPrice(p.stop, r.market))), h("span", { class: "up" }, "יעד ", num(fmtPrice(p.target, r.market))));
-      const card = h("div", { class: "pcard" + (open ? " open" : ""), tabindex: "0", role: "button", "aria-expanded": open ? "true" : "false" },
+      const card = h("div", { class: "pcard" + (open ? " open" : "") },        // 2.110: the name is the button (WCAG: no control inside a control)
         h("div", { class: "pc-top" }, selBox("res", r.symbol, r.symbol),
-          h("div", { class: "pc-name" }, h("b", { class: "ltr pc-sym", text: shownSymbol(r) }), r.name ? h("span", { class: "muted", text: r.name }) : null, stockMeta(r)),
+          h("div", { class: "pc-name", tabindex: "0", role: "button", "aria-expanded": open ? "true" : "false" }, h("b", { class: "ltr pc-sym", text: shownSymbol(r) }), r.name ? h("span", { class: "muted", text: r.name }) : null, stockMeta(r)),
           h("span", { class: "chip go", text: short ? "שורט" : "קנייה" })),
         open ? null : warnEl(r),
-        h("div", { class: "pc-line" }, ...line, r.chart ? h("span", { class: "pc-spark" }, sparkline(r.chart)) : null),
+        h("div", { class: "pc-line" }, ...line, r.chart ? h("span", { class: "pc-spark" }, sparkOf(r)) : null),
         h("div", { class: "pc-tags" }, h("span", { class: "tag", text: fm.label }), h("span", { class: "tag muted", text: fm.exit_label })));
       const toggle = (ev) => { if (ev.target.closest(".pc-body")) return; if (S.open.has(key)) S.open.delete(key); else S.open.add(key); renderResults(); };
       card.addEventListener("click", toggle);
-      card.addEventListener("keydown", (ev) => { if ((ev.key === "Enter" || ev.key === " ") && !ev.target.closest(".pc-body")) { ev.preventDefault(); toggle(ev); } });
+      card.addEventListener("keydown", (ev) => { if ((ev.key === "Enter" || ev.key === " ") && ev.target.closest(".pc-name")) { ev.preventDefault(); toggle(ev); } });
       if (open) card.append(h("div", { class: "pc-body" }, fmDetail(r)));
       box.append(card);
     }
@@ -4796,40 +5393,43 @@
     for (const r of shown) {
       const b = r.pb || {}, p = r.plan, key = r.symbol + ":" + g + ":" + engineOf(r), open = S.open.has(key);
       const eng = g !== "base" && engineOf(r) !== "pullback";
-      const state = g === "base" ? "דשדוש " + b.days + " ימים" : eng ? (engineOf(r) === "breakout" ? (g === "long" ? "פרצה" : "נשברה") + " · " + daysWord(b.days_above) : ENGINE_NAME[g][engineOf(r)])
+      const higher = sellsHigher(p);
+      const state = g === "base" ? "דשדוש " + b.days + " " + unitsOf(isWeek(r)) : eng ? (engineOf(r) === "breakout" ? (g === "long" ? "פרצה" : "נשברה") + " · " + daysWord(b.days_above, isWeek(r)) : engineOf(r) === "spike" ? "זינקה " + b.up_days + " ימים" : ENGINE_NAME[g][engineOf(r)])
         : b.state === "rebound" ? (g === "long" ? "חזרה לעלייה" : "חזרה לירידה") + (b.confirmed ? " + אישור" : "")
         : b.rebound_wait ? "ממתינה לנר אישור" : b.early ? "בתחילת תיקון" : "באמצע תיקון";
       const chipClass = g === "base" ? "" : (eng || b.state === "rebound") ? " go" : " wait";
       const tags = newsTags(r).slice(0, 2);
       if (hardFails(b).length) tags.unshift(h("span", { class: "tag earn", title: "לא עובר: " + hardFails(b).join(", "), text: "לא עובר מסנן" }));
       if (b.near_line && g !== "base") tags.unshift(nearTag(r));
+      if (mktAgainst(r) && p) tags.unshift(mktTag(r));
       if (r.is_new) tags.unshift(h("span", { class: "tag new", text: "חדש" }));
       if (!p && r.plan_early && g === "short") tags.unshift(h("span", { class: "tag earn", text: "הצעת שורט 1:1" }));
-      if (b.fib && g !== "base") tags.push(h("span", { class: "tag fibtag " + ((FIB_ZONE[b.fib.zone] || [])[2] || ""), text: "פיבונאצ'י " + fmtNum(b.fib.pct, 1) + "% · " + ((FIB_ZONE[b.fib.zone] || [])[0] || "") }));
+      const fz = fibOf(r) && g !== "base" ? fibRead(b.fib, g) : null;
+      if (fz && fz.tag) tags.push(h("span", { class: "tag fibtag " + fz.cls, "data-help": "fib", text: fz.tag }));
       const line = g === "base"
         ? [h("span", {}, "עומק ", num(fmtNum(b.depth_pct, 1) + "%")), h("span", {}, "עד השיא ", num("+" + fmtNum(b.to_top_pct, 1) + "%"))]
         : p ? [h("div", { class: "pc-plan" },
-            h("div", { class: "pp", "data-help": "res-plan", "data-say": planSay(r, g, "entry") }, h("span", { class: "pp-l", text: g === "long" ? "כניסה" : "מכירה" }), h("b", { class: "num", text: fmtPrice(p.entry, r.market) })),
+            h("div", { class: "pp", "data-help": "res-plan", "data-say": planSay(r, g, "entry") }, h("span", { class: "pp-l" }, ...(higher ? ["מכירה, ", num("+" + fmtNum(p.over_pct, 1) + "%")] : [g === "long" ? "כניסה" : "מכירה"])), h("b", { class: "num", text: fmtPrice(higher ? p.limit : p.entry, r.market) })),
             h("div", { class: "pp stop", "data-help": "res-plan", "data-say": planSay(r, g, "stop") }, h("span", { class: "pp-l", text: "סטופ" }), h("b", { class: "num", text: fmtPrice(p.stop, r.market) })),
             h("div", { class: "pp target", "data-help": "res-plan", "data-say": planSay(r, g, "target") }, h("span", { class: "pp-l", text: p.exit_ma ? "יציאה" : "יעד" }), h("b", { class: "num", text: p.exit_ma ? "ממוצע " + p.exit_ma : fmtPrice(p.target, r.market) })),
             p.risk_pct !== undefined && p.risk_pct !== null ? h("div", { class: "pp risk", "data-help": "res-plan", "data-say": planSay(r, g, "risk") }, h("span", { class: "pp-l", text: "סיכון" }), h("b", { class: "num", text: fmtNum(p.risk_pct, 1) + "%" })) : null)]
-        : [h("span", {}, num(String(b.down_days)), g === "long" ? " ימי ירידה" : " ימי עלייה"), h("span", {}, "עומק ", num(fmtNum(b.depth_pct, 1) + "%"))];
-      const card = h("div", { class: "pcard" + (open ? " open" : ""), tabindex: "0", role: "button", "aria-expanded": open ? "true" : "false" },
+        : [h("span", {}, num(String(b.down_days)), (isWeek(r) ? " שבועות " : " ימי ") + (g === "long" ? "ירידה" : "עלייה")), h("span", {}, "עומק ", num(fmtNum(b.depth_pct, 1) + "%"))];
+      const card = h("div", { class: "pcard" + (open ? " open" : "") },        // 2.110: the name is the button (WCAG: no control inside a control)
         h("div", { class: "pc-top" }, selBox("res", r.symbol, r.symbol),
           // 2.83, the user's phone: a long engine name squeezed the symbol under the tick box. The name now has the
           // whole row, and the engine's tag sits under it.
           // 2.105, user 2026-12-19: "in the results, shorten what can be, and keep what decides the trade open". A
           // closed card keeps the symbol, its state, hot, the score, the warning, the plan and the tags; the company's
           // name, its sector and its indexes come with the open card.
-          h("div", { class: "pc-name" }, h("b", { class: "ltr pc-sym", text: shownSymbol(r) }), open && r.name ? h("span", { class: "muted", text: r.name }) : null,
+          h("div", { class: "pc-name", tabindex: "0", role: "button", "aria-expanded": open ? "true" : "false" }, h("b", { class: "ltr pc-sym", text: shownSymbol(r) }), open && r.name ? h("span", { class: "muted", text: r.name }) : null,
             h("span", { class: "chip pc-chip" + chipClass, text: state, "data-help": "res-chip", "data-say": chipSay(r, g, state) }), hotChip(r), open ? stockMeta(r) : null),
           scoreDot(r)),
         open || g === "base" ? null : warnEl(r),
-        h("div", { class: "pc-line" }, ...line, r.chart ? h("span", { class: "pc-spark" }, sparkline(r.chart)) : null),
+        h("div", { class: "pc-line" }, ...line, r.chart ? h("span", { class: "pc-spark" }, sparkOf(r)) : null),
         tags.length ? h("div", { class: "pc-tags" }, ...tags) : null);
       const toggle = (ev) => { if (ev.target.closest(".pc-body")) return; if (S.open.has(key)) S.open.delete(key); else S.open.add(key); renderResults(); };
       card.addEventListener("click", toggle);
-      card.addEventListener("keydown", (ev) => { if ((ev.key === "Enter" || ev.key === " ") && !ev.target.closest(".pc-body")) { ev.preventDefault(); toggle(ev); } });
+      card.addEventListener("keydown", (ev) => { if ((ev.key === "Enter" || ev.key === " ") && ev.target.closest(".pc-name")) { ev.preventDefault(); toggle(ev); } });
       if (open) card.append(h("div", { class: "pc-body" }, pbDetail(r)));
       box.append(card);
     }
@@ -4848,17 +5448,44 @@
     week: [["26", "חצי שנה"], ["52", "שנה"], ["156", "3 שנים"], ["260", "5 שנים"], ["0", "הכל"]],
     month: [["24", "שנתיים"], ["60", "5 שנים"], ["120", "10 שנים"], ["0", "הכל"]], year: [["0", "הכל"]] };
   const EX_DEFAULT = { hour: 140, day: 130, week: 104, month: 60, year: 0 };
+  // 2.121, user 2026-12-22 ("make the chart exact and comfortable to review, in every aspect: price, candles"): on a phone
+  // 1,600 daily candles stood on 280 points, six on each other. When a range holds more candles than can be told apart,
+  // the same dates are shown in the next frame (weeks, months, years) - whole candles, built from the days; zooming in
+  // brings the chosen frame back. The averages stay those of the chosen frame.
+  const EX_CHAIN = { hour: ["hour"], day: ["day", "week", "month", "quarter", "year"], week: ["week", "month", "quarter", "year"], month: ["month", "quarter", "year"], year: ["year"] };
+  const EX_PHONE = { hour: 70, day: 66, week: 104, month: 60, year: 0 };
+  const EX_WORD = { hour: "שעתיים", day: "יומיים", week: "שבועיים", month: "חודשיים", quarter: "רבעוניים (שלושה חודשים לנר)", year: "שנתיים" };
+  const EX_MONTHS = ["ינו׳", "פבר׳", "מרץ", "אפר׳", "מאי", "יוני", "יולי", "אוג׳", "ספט׳", "אוק׳", "נוב׳", "דצמ׳"];
   // 2.109, user 2026-12-19: "next to each average, the color of its line" - one color each, shared by the line, its
   // box and its value under the chart
-  const EX_MA_COLOR = { 5: "#2a9d8f", 20: "#5b8def", 50: "#e0a43a", 200: "#b35cd6" };
-  const maSwatch = (n) => h("span", { class: "ma-sw", "aria-hidden": "true", style: "background:" + EX_MA_COLOR[n] });
+  // 2.122, user 2026-12-22: "an average of 200, of 100, of 50 and of 20 for every stock on the chart, that can be marked and
+  // unmarked, in different colors". The choice is kept, for every stock. The colors are the page's (--ma20...), and the longer
+  // the average the thicker its line. The 5-day one belongs to the "back to the average" exit: it is there when asked for.
+  const MA_DAYS = [20, 50, 100, 200];
+  const maSwatch = (n) => h("span", { class: "ma-sw m" + n, "aria-hidden": "true" });
+  function maChoice() {
+    if (!S.chartMa) {
+      let kept = null;
+      try { kept = JSON.parse(localStorage.getItem("chartMa") || "null"); } catch (e) { kept = null; }
+      S.chartMa = { 5: false, 20: true, 50: true, 100: true, 200: true };
+      for (const n of [5].concat(MA_DAYS)) if (kept && typeof kept[n] === "boolean") S.chartMa[n] = kept[n];
+    }
+    return S.chartMa;
+  }
+  function setMaChoice(n, on) {
+    maChoice()[n] = !!on;
+    try { localStorage.setItem("chartMa", JSON.stringify(S.chartMa)); } catch (e) { /* lasts until the window closes */ }
+  }
   const EX_DATA = {};                       // symbol + frame -> the server's answer, for this window's life
+  const HELP_TOUCH = "התראת מחיר: \"🔔 הוסף התראה\", או לחיצה ארוכה על הגרף בגובה המחיר. גוררים את הקו מכל מקום בגרף (על ציר המחירים מימין: תזוזה עדינה), ושומרים בפס שלמטה (פותחים אותו למעלה ל-−/+ והקלדה). לשינוי או מחיקה: גע בקו ההתראה או גרור אותו. זום על המחיר: שתי אצבעות על המספרים מימין; נגיעה כפולה שם או \"⟲ אוטו\" מחזירה. אצבע אחת: הזזה לכל הכיוונים. שתי אצבעות: זום. נגיעה בנר: כל הנתונים שלו. לציור: פתח \"✎ ציור\", בחר כלי ולחץ על הגרף (קו מגמה: שתי לחיצות). \"⤢ מסך מלא\" משאיר רק את הגרף, ו\"⟳ לרוחב\" מסובב אותו גם כשהסיבוב בטלפון נעול. הכפתורים ‹ › שליד התאריך עוברים נר אחד אחורה או קדימה. פיבונאצ'י: התוכנה מודדת לבד מהשפל האחרון עד השיא האחרון (בירידה: מהשיא עד השפל). \"✎ עריכה\": נקודות, רמות, צבעים ומראה. אפשר גם לגעת באחת משתי הנקודות ואז לגרור אותה. \"⟲\" מחזיר את המדידה של התוכנה.";
+  const HELP_MOUSE = "התראת מחיר: \"🔔 הוסף התראה\", או הצבע על המחיר ולחץ על ה-⊕ שליד הקו; אחר כך גוררים את הקו או מקלידים מחיר. לשינוי או מחיקה: לחץ על קו ההתראה או גרור אותו. גלגלת על המספרים מימין: זום על המחיר (לחיצה כפולה שם או \"⟲ אוטו\" מחזירה). גלגלת: זום. גרירה: הזזה. הצבע על נר כדי לראות את כל הנתונים שלו. לציור: פתח \"✎ ציור\", בחר כלי ולחץ על הגרף (קו מגמה: שתי לחיצות). ליד נר, הקו נצמד לפתיחה, לגבוה, לנמוך או לסגירה שלו. הקווים נשמרים לכל מניה ומופיעים בכל טווח זמן. הכפתורים ‹ › שליד התאריך עוברים נר אחד אחורה או קדימה. \"⤢ מסך מלא\" פורס את הגרף על כל המסך (Esc יוצא). פיבונאצ'י: התוכנה מודדת לבד מהשפל האחרון עד השיא האחרון (בירידה: מהשיא עד השפל). \"✎ עריכה\": נקודות, רמות, צבעים ומראה. אפשר גם לגרור אחת משתי הנקודות. \"⟲ אוטומטי\" מחזיר את המדידה של התוכנה.";
   function exGroup(rows, frame) {
     if (frame === "day" || frame === "hour") return rows.map((x) => ({ t: x[0], t2: x[0], o: x[1], h: x[2], l: x[3], c: x[4], v: x[5], n: 1 }));
     // weeks run Sunday to Saturday: a US week (Mon-Fri) and a Tel Aviv week (Sun-Thu until 2026, Mon-Fri since)
     // each fall inside one of them
     const keyOf = (d) => {
       if (frame === "month") return d.slice(0, 7);
+      if (frame === "quarter") return d.slice(0, 4) + "-" + Math.ceil(+d.slice(5, 7) / 3);
       if (frame === "year") return d.slice(0, 4);
       const dt = new Date(d + "T00:00:00Z");
       return new Date(dt.getTime() - dt.getUTCDay() * 86400000).toISOString().slice(0, 10);
@@ -4874,8 +5501,9 @@
   function exLabel(b, frame) {
     if (frame === "hour") return fmtDate(b.t.slice(0, 10)) + " " + b.t.slice(11, 16);
     if (frame === "day") return fmtDate(b.t) + " (" + weekday(b.t) + ")";
-    if (frame === "week") return "שבוע " + fmtDate(b.t) + " עד " + fmtDate(b.t2);
+    if (frame === "week") return "שבוע " + fmtDate(b.t, true) + " עד " + fmtDate(b.t2);
     if (frame === "month") return b.k.slice(5) + "/" + b.k.slice(0, 4);
+    if (frame === "quarter") return "רבעון " + b.k.slice(5) + " של " + b.k.slice(0, 4);
     return b.k;
   }
   function loadDrawings(sym) { try { return JSON.parse(localStorage.getItem("draw:" + sym) || "[]"); } catch (e) { return (S.drawMem || {})[sym] || []; } }
@@ -4883,24 +5511,29 @@
     S.drawMem = S.drawMem || {}; S.drawMem[sym] = list;
     try { localStorage.setItem("draw:" + sym, JSON.stringify(list)); } catch (e) { /* kept until the window closes */ }
   }
-  // 2.68, user 2026-12-14: Fibonacci on a base ("only in the base"), "automatic, and can be moved". The two points
-  // start where the server measured the base's ruler (pullback.base_fib); a point dragged in the full-screen chart
-  // is kept per stock, until the base itself changes (a new top or start) or "⟲" puts it back.
-  const FIB_DRAW = [0, 23.6, 38.2, 50, 61.8, 78.6, 100];
-  function fibAuto(fb) { return fb && fb.from_date && fb.to_date ? { a: { t: fb.from_date, p: fb.from }, b: { t: fb.to_date, p: fb.to } } : null; }
-  function loadFibPts(sym, fb) {
-    const auto = fibAuto(fb);
-    if (!auto) return null;
-    let kept = null;
-    try { kept = JSON.parse(localStorage.getItem("fibpts:" + sym) || "null"); } catch (e) { kept = ((S.fibMem || {})[sym]) || null; }
-    return kept && kept.auto === fb.from_date + "|" + fb.to_date && kept.a && kept.b ? { a: kept.a, b: kept.b } : auto;
+  // 2.68, user 2026-12-14: Fibonacci "automatic, and can be moved". 2.122: on every stock. The two points start where the
+  // program measured them (fibSet, in the chart); points set by hand are kept per stock.
+  const fibAuto = (fb) => (fb && fb.from_date && fb.to_date ? { a: { t: fb.from_date, p: fb.from }, b: { t: fb.to_date, p: fb.to } } : null);
+  const fibKey = (P) => P.a.t.slice(0, 10) + "|" + P.b.t.slice(0, 10);
+  // 2.123: a ruler set by hand stays as it was set until "⟲" (before, the program's next measure took its place). The day's
+  // open is kept with it: after a split the history is told in other prices, and the points go with it.
+  function fibKept(sym) {
+    try { return JSON.parse(localStorage.getItem("fibpts:" + sym) || "null"); } catch (e) { return (S.fibMem || {})[sym] || null; }
   }
-  function saveFibPts(sym, fb, pts) {
-    const v = { auto: fb.from_date + "|" + fb.to_date, a: pts.a, b: pts.b };
+  const openOf = (sym, t) => { const x = ((EX_DATA[sym + ":day"] || {}).rows || []).find((q) => q[0] === t.slice(0, 10)); return x ? x[1] : null; };
+  function loadFibPts(sym, auto) {
+    const kept = fibKept(sym);
+    if (!kept || !kept.a || !kept.b || !(kept.a.p > 0) || !(kept.b.p > 0)) return null;
+    if (kept.v !== 2) return auto && kept.auto === fibKey(auto) ? { a: kept.a, b: kept.b } : null;                 // dragged before 2.123
+    const now = kept.o ? openOf(sym, kept.a.t) : null, k = now ? now / kept.o : 1, at = (q) => ({ t: q.t, p: Math.abs(k - 1) > 0.02 ? Math.round(q.p * k * 10000) / 10000 : q.p });
+    return { a: at(kept.a), b: at(kept.b) };
+  }
+  function putFibPts(sym, v) {
     S.fibMem = S.fibMem || {}; S.fibMem[sym] = v;
-    try { localStorage.setItem("fibpts:" + sym, JSON.stringify(v)); } catch (e) { /* kept until the window closes */ }
+    try { if (v) localStorage.setItem("fibpts:" + sym, JSON.stringify(v)); else localStorage.removeItem("fibpts:" + sym); } catch (e) { /* kept until the window closes */ }
   }
-  function fibLevelsOf(P) { return FIB_DRAW.map((lv) => [lv, P.b.p - (P.b.p - P.a.p) * lv / 100]); }
+  const fibNotes = () => document.querySelectorAll(".fib-mine").forEach(fibMineSay);
+  const saveFibPts = (sym, pts) => putFibPts(sym, pts ? { v: 2, a: pts.a, b: pts.b, o: openOf(sym, pts.a.t) } : null);
   // The bar a moment belongs to: the last bar that starts at or before it. Works across timeframes, so a line
   // drawn on days stands on the same dates in weeks or months.
   function barAt(bars, t) {
@@ -4912,23 +5545,97 @@
   }
   function chartPanel(r, opts) {
     opts = opts || {};
-    const big = !!opts.big;
-    const st = { frame: "day", mode: chartMode(), ma: { 5: !!(r.plan && r.plan.exit_ma), 20: false, 50: !big ? false : true, 200: false }, bars: [], i0: 0, i1: 0, hover: -1, tool: null, pending: null, draw: loadDrawings(r.symbol), alerts: null, crossP: null, ed: null, yz: null };
-    const baseFib = r.group === "base" ? (r.pb || {}).fib || null : null;      // 2.68: the base's ruler, its points movable
-    st.fibPts = baseFib ? loadFibPts(r.symbol, baseFib) : null;
-    let fibDrag = null;
-    const f = priceFmt(r.market);
+    const big = !!opts.big, mkId = marketOf(r.symbol);
+    const foundOn = isWeek(r) ? "week" : "day";                  // the candles of the scan that found it: its row carries them
+    const home = opensWeek(r) ? "week" : "day";                  // the chart that opens first (2.126; 2.128: weeks for every stock)
+    const ma5on = !!(r.plan && r.plan.exit_ma === 5);
+    const st = { frame: home, mode: chartMode(), ma: Object.assign({}, maChoice(), ma5on ? { 5: true } : {}, r.crossView ? { 50: true, 200: true } : {}), want: home, rows: [], by: {}, bars: [], i0: 0, i1: 0, n: 0, hover: -1, tool: null, pending: null, draw: loadDrawings(r.symbol), alerts: null, crossP: null, ed: null, yz: null };
+    // 2.122: the ruler: its points as measured (fibAt), the ones in use (fibPts: those, or dragged by hand), and whether a tap
+    // opened them to a finger (fibSel); fibSide: the trade it is asked for
+    const fibSide = r.group === "long" || r.group === "short" ? r.group : r.plan ? (r.plan.side === "short" ? "short" : "long") : null;
+    st.fibAt = st.fibPts = st.fibGone = null; st.fibSel = st.fibMine = false;
+    let fibDrag = null, maKey = null;                            // maKey: the small chart's list of averages
+    const maKeySay = () => { const on = MA_DAYS.concat(5).filter((n) => st.ma[n]).sort((a, b) => a - b); maKey.hidden = !on.length; maKey.replaceChildren("ממוצע ", ...on.map((n) => h("span", {}, maSwatch(n), num(String(n))))); };
+    // 2.123: the chart on the whole screen (fs), turned sideways by the program (turn), the controls that are open there
+    // (sheet), the ruler's editor (fibEd) and the points being marked on the chart (pick)
+    st.fs = st.turn = false; st.sheet = st.fibEd = st.pick = null;
+    // 2.124, user 2026-12-23 (a video: MIR, weeks): "there is a jump in the chart when I move it right and left, you see it mostly in
+    // the price". Two things leapt: the price was fitted again, at once, with every candle that came in or went out, and the
+    // chart moved a whole candle at a time. Now:
+    // - the time on the screen is a place that may be inside a candle (v0) and a width in candles (vn); i0 to i1 are the
+    //   candles that are seen, also in part. A finger holds a point of the chart (grab), and that point stays under it;
+    // - what the drawing is measured by - the price's two ends, the volume's top, the width of the axis - is where the "camera"
+    //   (cam) is. While the chart is moved it stays (held, holdRange), and wherever it has to go it glides (soft), never leaps
+    st.v0 = st.vn = 0; st.grab = st.held = st.yzWas = null;
+    const cam = {}, wordW = new Map();                           // wordW: how wide the words on the chart are, measured when it rests
+    function win(v0, vn) {
+      const N = st.bars.length, was = st.i0;
+      st.vn = Math.min(N, vn); st.v0 = Math.max(0, Math.min(v0, N - st.vn));
+      st.i0 = Math.floor(st.v0 + 1e-6); st.i1 = Math.min(N, Math.ceil(st.v0 + st.vn - 1e-6));
+      if (st.hover >= 0) { st.hover += was - st.i0; if (st.hover < 0 || st.hover >= st.i1 - st.i0) st.hover = -1; }      // the chosen candle stays the chosen one
+    }
+    // the candle the numbers tell of: the chosen one, or the last one whose middle is on the screen
+    const shownBar = () => (st.hover >= 0 && st.hover < st.n ? st.hover : Math.max(0, Math.min(st.n - 1, Math.floor(st.v0 + st.vn - 0.5 + 1e-6) - st.i0)));
+    const hold = () => { if (cam.lo) st.held = { lo: cam.lo.v, hi: cam.hi.v, vol: cam.vol.v, r: cam.r.v }; };
+    const grabAt = (px) => { hold(); st.grab = { at: st.v0 + (px - pad.l) / st.geo.slot, px: px }; };
+    // the held point goes under the finger. At the end of the candles the finger slips on and holds the point it is on, so a finger
+    // that turns back moves the chart at once
+    function carry() {
+      const g = st.grab, per = (W - pad.l - pad.r) / st.vn, v0 = g.at - (g.px - pad.l) / per;
+      win(v0, st.vn);
+      if (Math.abs(st.v0 - v0) > 1e-9) g.at = st.v0 + (g.px - pad.l) / per;
+    }
+    const letGo = () => { if (st.grab) { carry(); st.grab = null; soft(); } else if (owed) soft(); };
+    let raf = 0, lastT = 0, fresh = false, owed = false;         // owed: a finger still holds the chart; when it leaves, everything is measured again
+    // the next drawing is a frame of a movement (again: also what is written about the ruler may have changed)
+    function soft(again) { fresh = fresh || !!again; if (!raf) raf = requestAnimationFrame(frameStep); }
+    function frameStep(t) {
+      raf = 0;
+      if (!svg.isConnected) { lastT = 0; return; }
+      const dt = lastT ? Math.min(0.05, Math.max(0.001, (t - lastT) / 1000)) : 1 / 60;
+      lastT = t;
+      if (paint(dt)) { soft(); return; }
+      lastT = 0; owed = !!(st.grab || st.busy || fibDrag);
+      if (!owed) paint(0);                                       // it came to rest
+    }
+    function draw() { if (raf) cancelAnimationFrame(raf); raf = lastT = 0; paint(0); }
+    // the price as the exchange writes it: a US stock under a dollar in 4 digits, an agorot price with its fraction
+    const f0 = priceFmt(r.market);
+    const f = (v) => v === null || v === undefined || Number.isNaN(Number(v)) ? "–" : r.market === "TA"
+      ? fmtNum(v, Math.abs(v - Math.round(v)) < 0.005 ? 0 : Math.abs(v * 10 - Math.round(v * 10)) < 0.05 ? 1 : 2) : Math.abs(v) < 1 ? fmtNum(v, 4) : f0(v);
     const info = h("div", { class: "ex-info" });
     const msg = h("div", { class: "muted small ex-msg" });
     const check = h("div", { class: "small ex-check" });
-    // On a phone the full-screen chart is drawn at the phone's own size (its text then reads at normal size, and
-    // it takes most of the height); elsewhere the wide layout as before.
-    const phoneBig = big && window.innerWidth <= 900;
-    const W = phoneBig ? Math.max(340, Math.round(window.innerWidth - 12)) : 1100;
-    const sideways = phoneBig && window.innerWidth > window.innerHeight;     // the options fold away: the chart gets the screen
-    const H = phoneBig ? (sideways ? Math.max(200, Math.round(window.innerHeight - 175)) : Math.max(330, Math.round(window.innerHeight - 270))) : big ? 520 : 440;
-    const pad = { l: 8, r: phoneBig ? 60 : 84, t: 14 }, pb = Math.round(H * (big && !phoneBig ? 380 / 520 : 0.73)), vt = pb + 12, vb = Math.round(H * (big && !phoneBig ? 470 / 520 : 0.9));
-    const svg = s("svg", { class: "ex-svg", viewBox: "0 0 " + W + " " + H, role: "img", "aria-label": "גרף של " + shownSymbol(r) });
+    // 2.121: the drawing has the real size of its place on the screen (a text of 12 is 12), measured, never assumed:
+    // before, a row that stuck out of the screen made the page wider, and the chart was drawn for that width.
+    const vw = () => document.documentElement.clientWidth || window.innerWidth;
+    const phoneBig = big && vw() <= 900, touchy = vw() <= 900;
+    let W = phoneBig ? Math.max(280, vw() - 12) : big ? Math.min(1160, Math.max(600, vw() - 90)) : Math.max(260, Math.min(1100, vw() - (touchy ? 48 : 120)));
+    let H = big ? 460 : touchy ? 240 : 400;
+    const pad = { l: 6, r: 62, t: 16 };
+    let pb = 0, vt = 0, vb = 0;
+    const lay = () => { vb = H - 24; vt = vb - Math.max(34, Math.round(H * (big ? 0.15 : 0.16))); pb = vt - 10; svg.setAttribute("viewBox", "0 0 " + W + " " + H); };
+    const svg = s("svg", { class: "ex-svg", role: big ? "group" : "img", "aria-label": "גרף של " + shownSymbol(r) });
+    lay();
+    const place = h("div", { class: "ex-chart" }, svg);
+    // the size of its place: the width it got, and (full screen) the height left under what stands above it
+    function fitSize() {
+      const w = Math.round(place.clientWidth);
+      if (!(w > 0)) return;
+      fitRanges(); fitMa(); fitFib();
+      let hh = touchy ? Math.round(Math.min(280, Math.max(210, w * 0.68))) : Math.round(Math.min(440, w * 0.42));
+      if (st.fs) {
+        hh = place.clientHeight;
+        if (hh < 40) return;                                    // no room yet (the keyboard is open, the sheet is being built)
+      } else if (big) {
+        const ov = place.closest(".ex-overlay"), top = place.getBoundingClientRect().top + (ov ? ov.scrollTop : 0) - (ov ? ov.getBoundingClientRect().top : 0);
+        const side = window.innerWidth > window.innerHeight && window.innerHeight < 520;
+        hh = side ? Math.max(200, window.innerHeight - 20) : Math.min(phoneBig ? 760 : 620, Math.max(phoneBig ? 320 : 360, window.innerHeight - top - (phoneBig ? 62 : 120)));      // 2.122: a phone's screen holds the chart with the buttons under it
+      }
+      hh = Math.round(hh);
+      if (Math.abs(w - W) < 1 && Math.abs(hh - H) < (st.fs ? 1 : 3)) return;
+      W = w; H = hh; lay(); refit(); draw();
+    }
     const uid = Math.random().toString(36).slice(2, 9);
     const seg = (items, cur, on) => {
       const g = h("div", { class: "modeseg" }, items.map(([v, t]) => h("button", { type: "button", class: String(v) === String(cur) ? "on" : "", "data-v": v, text: t })));
@@ -4936,20 +5643,192 @@
         g.querySelectorAll("button").forEach((b) => b.classList.toggle("on", b === ev.target)); on(v); });
       return g;
     };
-    const rangeBox = h("span", {});
-    const setRange = (n) => { const N = st.bars.length; st.i1 = N; st.i0 = n > 0 ? Math.max(0, N - n) : 0; st.yz = null; draw(); };
-    const buildRanges = () => rangeBox.replaceChildren(seg(EX_RANGES[st.frame], "", (v) => setRange(+v)));
-    const maBox = h("span", { class: "ex-ma" }, ...[5, 20, 50, 200].map((n) => {
-      const i = h("input", { type: "checkbox", checked: st.ma[n] }); i.addEventListener("change", () => { st.ma[n] = i.checked; draw(); });
-      return h("label", { class: "small ma-lbl" }, i, " ", maSwatch(n), "ממוצע " + n);
-    }), (r.pb || {}).fib && (r.group !== "base" || st.fibPts) ? (() => {
-      const i = h("input", { type: "checkbox", checked: fibLines() }); i.addEventListener("change", () => { setFibLines(i.checked); draw(); });
-      const tl = r.group === "base" ? (big ? "גרור את אחת משתי הנקודות כדי למתוח את הפיבונאצ'י אחרת" : "במסך מלא אפשר לגרור את שתי הנקודות") : "";
-      return h("label", { class: "small", title: tl }, i, " פיבונאצ'י");
-    })() : null);
-    const fibReset = h("button", { type: "button", class: "btn sm", text: "⟲ פיבונאצ'י אוטומטי", hidden: true, title: "החזר את שתי הנקודות למתיחה של התוכנה",
-      onclick: () => { st.fibPts = fibAuto(baseFib); saveFibPts(r.symbol, baseFib, st.fibPts); draw(); } });
-    if (baseFib) maBox.append(fibReset);
+    const rangeBox = h("div", { class: "ex-ranges" });
+    // how many candles can still be told apart
+    const maxBars = () => Math.max(20, Math.floor((W - pad.l - pad.r) / (touchy ? 1.75 : 2)));
+    // shows these dates, in the finest frame (from the chosen one up) whose candles can be told apart
+    function view(t0, t1, keep) {
+      const chain = EX_CHAIN[st.want], cap = maxBars() * (keep ? 0.85 : 1);
+      let pick = null;
+      for (const fr of chain) {
+        const B = barsOf(fr);
+        if (!B.length) continue;
+        let i1 = B.length;
+        while (i1 > 1 && B[i1 - 1].t > t1) i1--;
+        let i0 = 0;
+        while (i0 < i1 - 1 && B[i0].t2 < t0) i0++;
+        pick = { fr: fr, B: B, i0: i0, i1: i1 };
+        if (i1 - i0 <= (fr === st.frame ? maxBars() : cap)) break;
+      }
+      if (!pick) { win(0, 0); return; }
+      if (keep && pick.fr === st.frame && st.vn <= maxBars()) return;      // the same candles: the window stays where it is
+      if (pick.fr !== st.frame) { st.hover = -1; st.held = null; }
+      st.frame = pick.fr; st.bars = pick.B;
+      const wide = Math.min(pick.i1 - pick.i0, maxBars());                 // more than that only in the coarsest frame there is (hours)
+      win(pick.i1 - wide, wide);
+      const lit = frameSeg.querySelector('button[data-v="' + st.frame + '"]') ? st.frame : st.want;
+      frameSeg.querySelectorAll("button").forEach((x) => x.classList.toggle("on", x.getAttribute("data-v") === lit));
+      autoNote.textContent = st.frame === st.want ? "" : "כדי שכל נר ייראה ברור, הטווח הזה מוצג בנרות " + EX_WORD[st.frame] + ". הממוצעים נשארים של נרות " + EX_WORD[st.want] + ". בזום פנימה חוזרים אליהם.";
+      autoNote.hidden = st.frame === st.want;
+    }
+    function refit() {                                   // after a zoom or a new size: the same dates, in the right frame
+      if (!st.bars.length || st.i1 <= st.i0) return false;
+      const was = st.frame, a = st.bars[st.i0], z = st.bars[Math.min(st.bars.length, st.i1) - 1];
+      const finer = EX_CHAIN[st.want].indexOf(st.frame) > 0;
+      if (st.vn <= maxBars() && !finer) return false;
+      view(a.t, z.t2, true);
+      return was !== st.frame;
+    }
+    const barsOf = (fr) => (st.by[fr] = st.by[fr] || exGroup(st.rows, fr));
+    const setRange = (n) => {
+      const B = barsOf(st.want), N = B.length;
+      st.yz = st.held = null; st.hover = -1;
+      if (!N) { win(0, 0); draw(); return; }
+      st.frame = st.want;
+      view(B[n > 0 ? Math.max(0, N - n) : 0].t, B[N - 1].t2);
+      draw();
+    };
+    const buildRanges = (cur) => { rangeBox.replaceChildren(seg(EX_RANGES[st.want].filter(([n]) => EX_CHAIN[st.want].length > 1 || st.want === "year" || (+n > 0 && +n <= maxBars())), String(cur), (v) => setRange(+v))); fitRanges(); };
+    // a row of controls stays one row on a phone: its letters a little smaller when the phone's text is large, and only
+    // when even that is not enough, its roomier form (class "two")
+    function fitRow(el, least, over) {
+      if (!phoneBig || !el || !el.clientWidth) return;
+      const out = over || (() => el.scrollWidth > el.clientWidth + 0.5);
+      el.classList.remove("two");
+      let k = 1;
+      do { el.style.setProperty("--fit", k.toFixed(2)); k -= 0.04; } while (out() && k >= least - 0.001);
+      el.classList.toggle("two", out());
+    }
+    const fitRanges = () => fitRow(rangeBox.firstChild, 0.8);
+    // 2.124: letters that became smaller for a long number stay so until the row has another width: they do not jump with every candle
+    const fitMa = () => { st.maLong = Math.max(0, ...Object.keys(maChips).filter((n) => +n).map((n) => maChips[n].textContent.length)); fitRow(maBar, 0.8, () => [...maBar.children].some((c) => c.scrollWidth > c.clientWidth + 0.5)); };
+    function fitFib() {
+      fibEditBtn.textContent = "✎ עריכה"; fitRow(fibRow, 0.86);
+      if (fibRow.classList.contains("two") && !fibEditBtn.hidden) { fibEditBtn.textContent = "✎"; fitRow(fibRow, 0.8); }
+    }
+    const autoNote = h("div", { class: "muted small ex-auto", hidden: true });
+    // the averages and the ruler, right above the chart: a box to mark each, in its line's color, and its value at the
+    // chosen candle (showInfo); the ruler's reading is of the correction now
+    const maChips = {}, maBar = h("div", { class: "ma-bar", role: "group", "aria-label": "ממוצעים נעים על הגרף", "data-help": "chart-ma" });
+    function buildMa() {
+      for (const n in maChips) delete maChips[n];
+      st.maLong = 0;                                             // other boxes: fitted anew
+      const cap = h("span", { class: "ma-cap muted" }), list = (st.ma[5] || ma5on ? [5] : []).concat(MA_DAYS);
+      maChips.cap = cap;
+      maBar.style.setProperty("--n", list.length);
+      maBar.replaceChildren(cap, ...list.map((n) => {
+        const i = h("input", { type: "checkbox", checked: st.ma[n], "aria-label": "ממוצע " + n }), v = h("span", { class: "num ma-v", dir: "ltr" });
+        i.addEventListener("change", () => { st.ma[n] = i.checked; setMaChoice(n, i.checked); if (n === 5) ma5tick.checked = i.checked; draw(); });
+        maChips[n] = v;
+        return h("label", { class: "ma-chip m" + n }, h("span", { class: "ma-top" }, i, h("b", { class: "num", text: String(n) })), v);
+      }));
+    }
+    const ma5tick = h("input", { type: "checkbox", checked: st.ma[5] });
+    ma5tick.addEventListener("change", () => { st.ma[5] = ma5tick.checked; setMaChoice(5, ma5tick.checked); buildMa(); draw(); });
+    const ma5 = h("label", { class: "ma-chip m5 small", "data-help": "chart-ma" }, h("span", { class: "ma-top" }, ma5tick, h("span", { text: "ממוצע 5" })));
+    const fibTick = h("input", { type: "checkbox", checked: fibLines() });
+    fibTick.addEventListener("change", () => { setFibLines(fibTick.checked); st.fibSel = !!st.fibEd; stopPick(); if (fibTick.checked) fibInView(); draw(); });
+    const fibReset = h("button", { type: "button", class: "btn sm fib-reset", text: "⟲ אוטומטי", hidden: true, title: "החזר את שתי הנקודות למדידה של התוכנה", "aria-label": "⟲ אוטומטי: שתי הנקודות חוזרות למדידה של התוכנה",
+      onclick: () => { stopPick(); saveFibPts(r.symbol, null); if (!st.fibEd) st.fibSel = false; fibSet(); draw(); feChanged(); } });
+    const fibEditBtn = h("button", { type: "button", class: "btn sm fib-edit", "data-help": "fib-edit", text: "✎ עריכה", title: "עריכת הפיבונאצ'י: נקודות, רמות, צבעים ומראה", "aria-label": "✎ עריכה של הפיבונאצ'י", onclick: () => openFib() });
+    const fibSay = h("span", { class: "fib-say" });
+    const fibRow = h("div", { class: "fib-row", "data-help": "fib" }, h("label", { class: "ma-chip fib" }, h("span", { class: "ma-top" }, fibTick, h("b", { text: "פיבונאצ'י" }))), fibSay, big ? fibEditBtn : null, fibReset);
+    // 2.123, user 2026-12-23: "an option to open the chart on a full screen". Only the chart, on all of the screen: over it one
+    // line of the stock and the buttons, and the numbers of the chosen candle, the averages and the ruler; under it (beside it,
+    // when the screen is wide) one row of tools. A tool's controls are the same ones of the usual view, lent while it is open.
+    const fsPrice = h("span", { class: "fs-price" }), fsNums = h("div", { class: "fs-row" }), fsMa = h("div", { class: "fs-row" }), fsFib = h("div", { class: "fs-row" });
+    const turnBtn = h("button", { type: "button", class: "btn sm fs-turn", text: "⟳ לרוחב", onclick: () => setTurn(!st.turn) });
+    const fsOne = h("div", { class: "fs-one" }, fsNums, fsFib);
+    const fsTop = h("div", { class: "fs-top" }, h("div", { class: "fs-id" }, h("b", { class: "ltr", text: shownSymbol(r) }), fsPrice), h("div", { class: "fs-line" }, fsOne, fsMa),
+      h("div", { class: "fs-btns" }, turnBtn, h("button", { type: "button", class: "btn sm fs-exit", text: "✕", title: "יציאה ממסך מלא", "aria-label": "יציאה ממסך מלא", onclick: () => setFs(false) })));
+    const fsSheet = h("div", { class: "fs-sheet", hidden: true });
+    const FS_TOOLS = [["time", "טווח"], ["ma", "ממוצעים"], ["fib", "פיבונאצ'י"], ["alert", "התראה"], ["draw", "ציור"]];
+    const fsTools = h("div", { class: "fs-tools", role: "toolbar", "aria-label": "כלי הגרף" }, FS_TOOLS.map(([k, t]) => h("button", { type: "button", "data-k": k, text: t, onclick: () => (k === "alert" ? openEditor(st.crossP !== null ? st.crossP : nowPrice(), null) : k === "fib" ? openFib() : openTool(st.sheet === k ? null : k)) })));
+    // 2.126: the server's rulers of this stock, measured on the candles of the scan that found it (weekly or daily)
+    const rulers = () => { const F = (EX_DATA[r.symbol + ":day"] || {}).fib; return F && home === "week" && F.week ? F.week : F; };
+    // where the ruler stands: on the move the scan measured for this trade, until a newer one corrects (or, for a stock
+    // that was still correcting, until its correction ended in a new high or low); then, and for a stock without a trade,
+    // on the chart's own last move (the server measures both the same way, pullback.ruler). While that move still runs,
+    // its end goes on with the live price.
+    function fibSet() {
+      const all = rulers(), own = fibOf(r), pick = all && (fibSide ? all[fibSide] : all.any);
+      const now = pick && pick.from_date ? pick : all && all.any && all.any.from_date ? all.any : null;
+      let fb = now;
+      if (own && own.from_date) {
+        const x = st.want !== "hour" ? st.rows.find((q) => q[0] === own.to_date) : null;               // the same prices as the scan's (a split since is not)
+        const same = st.want === "hour" || (x && Math.abs((own.up ? x[2] : x[3]) / own.to - 1) < 0.03), seen = String(r.signal_date || "");
+        const over = (r.pb || {}).state !== "rebound" && st.rows.some((q) => String(q[0]).slice(0, 10) > seen && (own.up ? q[2] > own.to : q[3] < own.to));
+        if (same && !over && !(now && now.to_date > seen && now.pct >= 23.6)) fb = own;
+      }
+      st.fibGone = !fb && pick && pick.gone ? pick : null;
+      st.fibAt = fibAuto(fb);
+      if (fb && fb !== own) {
+        const P = st.fibAt, up = P.b.p > P.a.p;
+        for (let i = fibFrom(P); i < st.rows.length; i++) { const x = st.rows[i]; if (up ? x[2] > P.b.p : x[3] < P.b.p) P.b = { t: String(x[0]), p: up ? x[2] : x[3] }; }
+      }
+      const mine = loadFibPts(r.symbol, st.fibAt);
+      st.fibMine = !!mine;
+      st.fibPts = mine || (st.fibAt ? JSON.parse(JSON.stringify(st.fibAt)) : null);
+    }
+    // the first candle after the move's end
+    function fibFrom(P) {
+      const hours = st.want === "hour" && P.b.t.length > 10, cut = (t) => (hours ? String(t) : String(t).slice(0, 10)), end = hours ? P.b.t : P.b.t.slice(0, 10);
+      let i = st.rows.length;
+      while (i > 0 && cut(st.rows[i - 1][0]) > end) i--;
+      return i;
+    }
+    // how far back the correction since went, on the points in use: up to the candle that passed the move's end
+    function fibNow() {
+      const P = st.fibPts;
+      if (!P || P.a.p === P.b.p) return null;
+      const up = P.b.p > P.a.p;
+      let x = null;
+      for (let i = fibFrom(P); i < st.rows.length; i++) {
+        const q = st.rows[i];
+        x = x === null ? (up ? q[3] : q[2]) : up ? Math.min(x, q[3]) : Math.max(x, q[2]);
+        if (up ? q[2] > P.b.p : q[3] < P.b.p) break;
+      }
+      return { up: up, pct: x === null ? null : Math.max(0, 100 * (P.b.p - x) / (P.b.p - P.a.p)) };
+    }
+    // the candle a point of the ruler stands on; on the hours, that day's lowest (highest) one
+    function fibBar(pt, low) {
+      const B = st.bars, k = barAt(B, pt.t);
+      if (st.frame !== "hour" || pt.t.length > 10) return k;
+      let best = -1;
+      for (let i = Math.max(0, k); i < B.length && B[i].t.slice(0, 10) <= pt.t; i++) {
+        if (B[i].t.slice(0, 10) === pt.t && (best < 0 || (low ? B[i].l < B[best].l : B[i].h > B[best].h))) best = i;
+      }
+      return best < 0 ? k : best;
+    }
+    // the ruler starts on the screen, both points: a wider range when it takes one, never so wide that the candles close up
+    function fibInView() {
+      if (!st.fibPts || !fibLines() || !st.bars.length) return;
+      const P = st.fibPts, k = fibBar(P.a, P.b.p > P.a.p), i0 = Math.max(0, k - 3);
+      if (k >= 0 && k < st.i0 && st.i1 - i0 <= maxBars()) { st.hover = -1; win(i0, st.v0 + st.vn - i0); offRange(); }
+    }
+    function showFib() {
+      sayFib();
+      if (st.fibEd && st.fibEd.sync) st.fibEd.sync();
+      const now = fibSay.textContent + fibReset.hidden + fibEditBtn.hidden;                    // measured again only when its words changed (every move of a finger draws)
+      if (now !== st.fibSaid && !fibDrag) { st.fibSaid = now; fitFib(); }
+    }
+    function sayFib() {
+      const on = fibLines();
+      fibTick.checked = on;
+      fibReset.hidden = !(big && on && st.fibMine);
+      fibReset.textContent = touchy && !st.fibEd ? "⟲" : "⟲ אוטומטי";
+      fibEditBtn.hidden = !!st.fibEd;
+      fsFib.replaceChildren();
+      if (!on) { fibSay.replaceChildren(); return; }
+      const fb = st.fibPts ? fibNow() : st.fibGone;
+      if (!fb) { fibSay.replaceChildren(h("span", { class: "muted small", text: st.rows.length ? "אין כאן מהלך למדוד" : "" })); return; }
+      if (st.fibSel && !st.fibEd) { fibSay.replaceChildren(h("span", { class: "small", text: "גרור את הנקודות" })); return; }
+      const z = fibRead(fb, fibSide), good = z.ok || z.fits, P = st.fibPts, d = (t) => fmtDate(t.slice(0, 10), true);
+      fibSay.replaceChildren(...[h("b", { class: z.cls === "wait" ? "muted" : good ? "up" : "warnc", text: z.cell }), fibAgainst(fb, fibSide) && !st.fibEd ? h("b", { class: "warnc", text: "נגד השורט" }) : null,
+        P ? h("span", { class: "fib-from muted small" }, fb.up ? "מהשפל " : "מהשיא ", num(f(P.a.p)), " (" + d(P.a.t) + ")" + (fb.up ? " עד השיא " : " עד השפל "), num(f(P.b.p)), " (" + d(P.b.t) + ")", st.fibMine ? ", סומן ביד" : "") : null].filter(Boolean));
+      if (st.fs && phoneBig && !st.fibEd) fsFib.replaceChildren(maSwatch("fib"), h("span", { class: "muted fs-long", text: "פיבונאצ'י" + (st.fibMine ? " (ידני)" : "") }), h("b", { class: "fs-long " + (z.cls === "wait" ? "" : good ? "up" : "warnc"), text: z.cell }),
+        h("b", { class: "fs-short " + (z.cls === "wait" ? "" : good ? "up" : "warnc"), text: fb.gone ? "לא עובר" : fb.pct === null ? "אין תיקון" : (good ? "✓\u00a0" : "✗\u00a0") + fmtNum(fb.pct, 1) + "%" }));
+    }
     // drawing tools
     const toolBtns = h("div", { class: "modeseg" },
       h("button", { type: "button", "data-t": "trend", text: "╱ קו מגמה" }), h("button", { type: "button", "data-t": "hline", text: "― קו אופקי" }));
@@ -4971,7 +5850,7 @@
       } catch (e) { st.alerts = { above: null, below: null, sound: {} }; }
       draw();
     }
-    const nowPrice = () => { const q = (S.quotes || {})[r.symbol]; return q && q.price ? q.price : (st.bars.length ? st.bars[st.bars.length - 1].c : null); };
+    const nowPrice = () => { const q = chartQuote() || (st.rows.length ? null : S.quotes[r.symbol]); return q && q.price ? q.price : (st.bars.length ? st.bars[st.bars.length - 1].c : null); };
     // 2.61, user: "putting alerts on the chart is not so convenient - improve the touch and the precision, so it is
     // easier with the fingers". An editor: a line to drag from anywhere on the chart (on the price axis: in fine
     // steps), that snaps to the plan's and the pattern's levels; and a panel at the bottom with big -/+ (hold to
@@ -5016,11 +5895,24 @@
     }
     // the step of the -/+ buttons: about a tenth of a percent, in the broker's units (305 -> 0.1, 35 -> 0.01)
     const stepOf = (p) => Math.max(r.market !== "TA" && p < 1 ? 0.0001 : 0.01, Math.pow(10, Math.floor(Math.log10(Math.max(p, 1e-6))) - 3));
+    // a button that repeats while it is held: act(how many times so far). late (2.123): it acts when the finger leaves, or after
+    // it was held - in a list that scrolls, a finger that starts to scroll on the button changes nothing
+    function holdBtn(text, label, cls, act, late) {
+      const b = h("button", { type: "button", class: cls, text: text, "aria-label": label, title: label });
+      let timer = null, n = 0, held = false;
+      const once = () => act(n++), stop = () => { clearTimeout(timer); timer = null; };
+      const rep = () => { if (!b.isConnected) { stop(); return; } held = true; once(); timer = setTimeout(rep, 70); };
+      b.addEventListener("pointerdown", (ev) => { if (ev.button > 0) return; ev.preventDefault(); n = 0; held = false; if (!late) once(); stop(); timer = setTimeout(rep, 380); });
+      for (const e of ["pointerup", "pointerleave", "pointercancel"]) b.addEventListener(e, stop);
+      b.addEventListener("click", (ev) => { if (late ? !held : ev.detail === 0) { n = 0; once(); } held = false; });    // the keyboard; late: a tap
+      return b;
+    }
     let sheet = null, sheetInput = null, sheetInfo = null, sheetSum = null, sheetGrab = null, edDrag = null, lp = null, quietClickUntil = 0;
     function openEditor(price, from, opts) {
       const cur = nowPrice();
       if (!(price > 0)) price = cur;
       if (!(price > 0) || !st.n) { toast("אין עדיין נתונים בגרף.", true); return; }
+      if (st.sheet && !(opts && opts.drag)) openTool(null);      // one thing at a time at the bottom of the screen
       if (st.ed && st.ed.from === from && from) return;
       if (st.ed) closeEditor(true);
       st.ed = { price: price, from: from || null, snap: null, sound: !!(from && ((st.alerts || {}).sound || {})[from]) };
@@ -5061,6 +5953,7 @@
     // where the line may snap: the plan's and the pattern's levels, the user's lines, the high and low on screen
     function snapPoints() {
       const out = (st.lv || []).map(([v, , word]) => [v, word]);
+      if (st.fibPts && fibLines()) for (const q of fibLevelsOf(st.fibPts, fibLook())) out.push([q.v, "פיבונאצ'י " + fibRatio(q.r)]);
       for (const d of st.draw) if (d.type === "hline") out.push([d.p, "הקו שלך"]);
       return out.filter(([v]) => v > 0);
     }
@@ -5113,16 +6006,11 @@
     }
     function buildSheet() {
       const cur = nowPrice();
-      const stepBtn = (sign) => {
-        const b = h("button", { type: "button", class: "btn ed-step", text: sign > 0 ? "+" : "−", "aria-label": sign > 0 ? "העלה את המחיר" : "הורד את המחיר" });
-        let timer = null, n = 0;
-        const once = () => { const p = st.ed ? st.ed.price : cur; const k = stepOf(p) * (n > 14 ? 10 : 1); n++; if (sheetInput) sheetInput.blur(); setDraft(Math.max(k, Math.round((p + sign * k) / k) * k), null, true); };
-        const stop = () => { clearTimeout(timer); timer = null; };
-        b.addEventListener("pointerdown", (ev) => { ev.preventDefault(); n = 0; once(); stop(); const rep = () => { once(); timer = setTimeout(rep, 70); }; timer = setTimeout(rep, 380); });
-        for (const e of ["pointerup", "pointerleave", "pointercancel"]) b.addEventListener(e, stop);
-        b.addEventListener("click", (ev) => { if (ev.detail === 0) { n = 0; once(); } });    // the keyboard
-        return b;
-      };
+      const stepBtn = (sign) => holdBtn(sign > 0 ? "+" : "−", sign > 0 ? "העלה את המחיר" : "הורד את המחיר", "btn ed-step", (n) => {
+        const p = st.ed ? st.ed.price : cur, k = stepOf(p) * (n > 14 ? 10 : 1);
+        if (sheetInput) sheetInput.blur();
+        setDraft(Math.max(k, Math.round((p + sign * k) / k) * k), null, true);
+      });
       sheetInput = h("input", { type: "text", inputmode: "decimal", class: "ed-price num", dir: "ltr", "aria-label": "מחיר ההתראה", autocomplete: "off" });
       sheetInput.addEventListener("input", () => { const v = parseFloat(String(sheetInput.value).replace(",", ".")); if (v > 0) setDraft(v, null, true, true); });
       sheetInput.addEventListener("keydown", (ev) => {
@@ -5180,40 +6068,123 @@
       st.crossP = p;
       const yy = p === null ? -40 : st.geo.y(p);
       st.crossY.setAttribute("y1", yy); st.crossY.setAttribute("y2", yy);
-      st.crossVal.setAttribute("y", yy + 4); st.crossVal.textContent = p === null ? "" : f(p);
-      if (st.crossAdd) st.crossAdd.setAttribute("transform", "translate(" + (W - pad.r - (phoneBig ? 20 : 16)) + "," + yy + ")");
+      st.crossVal.setAttribute("y", yy + 4.5 * (st.kk || 1)); st.crossVal.textContent = p === null ? "" : f(p); st.crossBox.setAttribute("y", yy - 8 * (st.kk || 1));
+      // 2.123: no "+" while the ruler is edited or a line is drawn: on the last candles it took the click meant for them
+      if (st.crossAdd) st.crossAdd.setAttribute("transform", "translate(" + (W - pad.r - (phoneBig ? 20 : 16)) + "," + (st.fibEd || st.tool ? -40 : yy) + ")");
     }
 
     async function load(frame) {
-      st.frame = frame;
-      const need = frame === "hour" ? "hour" : "day", key = r.symbol + ":" + need;
-      if (!EX_DATA[key]) {
-        msg.textContent = "טוען נתונים...";
-        try { EX_DATA[key] = await api("/api/chart?symbol=" + encodeURIComponent(r.symbol) + "&frame=" + need); }
-        catch (e) { EX_DATA[key] = { rows: [], problem: e.message }; }
+      st.want = frame;
+      frameSeg.querySelectorAll("button").forEach((x) => x.classList.toggle("on", x.getAttribute("data-v") === frame));
+      const need = frame === "hour" ? "hour" : "day", key = r.symbol + ":" + need, mk = S.qMarkets[mkId] || {};
+      const kept = EX_DATA[key];
+      // how long the candles that are here stay good: an hour when nothing trades, and for days whose last candle follows
+      // the live price; else ten minutes, as long as the server itself keeps an answer
+      const good = (mk.open === false || need === "day" && liveOn() ? 60 : 10) * 60000;
+      if (!kept || !(kept.rows || []).length || Date.now() - (kept.got || 0) > good) {
+        if (!kept) msg.textContent = "טוען נתונים...";
+        try { EX_DATA[key] = Object.assign(await api("/api/chart?symbol=" + encodeURIComponent(r.symbol) + "&frame=" + need), { got: Date.now() }); }
+        catch (e) { EX_DATA[key] = kept && (kept.rows || []).length ? kept : { rows: [], problem: e.message }; }
       }
+      if (need === "day") { try { await ensureFull(r); } catch (e) { /* the comparison with the scan's days waits */ } }
+      if (st.want !== frame) return;                                 // another frame was chosen while this one loaded
       let d = EX_DATA[key];
       if (!(d.rows || []).length && need === "day" && r.chart && Array.isArray(r.chart.open)) {
         // no answer from the chart sources: the 90 days the scan itself downloaded
         const c = r.chart;
-        d = { rows: c.dates.map((t, i) => [t, c.open[i], c.high[i], c.low[i], c.closes[i], (c.volume || [])[i] || 0]), source: c.source, problem: (d.problem ? d.problem + ". " : "") + "מוצגים 90 הימים שהסריקה הורידה." };
+        d = { rows: c.dates.map((t, i) => [t, c.open[i], c.high[i], c.low[i], c.closes[i], (c.volume || [])[i] || 0]), source: c.source, problem: (d.problem ? d.problem + ". " : "") + (foundOn === "week" ? "מוצגים רק השבועות שהסריקה קראה." : "מוצגים 90 הימים שהסריקה הורידה.") };
       }
-      st.bars = exGroup(d.rows || [], frame);
-      msg.textContent = (st.bars.length ? "מקור: " + (d.source || "") + ". " + fmtNum(st.bars.length) + " נרות, מ-" + exLabel(st.bars[0], frame) + " עד " + exLabel(st.bars[st.bars.length - 1], frame) + "." : "") +
-        (frame === "hour" ? " נרות שעתיים: Yahoo, שנתיים אחרונות. השעות לפי שעון הבורסה." : "") + (d.problem ? " " + d.problem : "");
+      st.rows = (d.rows || []).map((x) => x.slice()); st.by = {}; st.frame = frame; st.held = st.infoKey = null;
+      st.at = d.at ? d.at * 1000 : 0; st.open = !!EX_DATA[key].open;
+      withQuote();
+      const B = barsOf(frame);
+      st.bars = B;
+      msg.textContent = (B.length ? "מקור: " + (d.source || "") + ". " + fmtNum(B.length) + " נרות, מ-" + exLabel(B[0], frame) + " עד " + exLabel(B[B.length - 1], frame) + "." : "") +
+        (frame === "hour" ? " נרות שעתיים: Yahoo, שנתיים אחרונות. השעות לפי שעון הבורסה." : "") +
+        (B.length && lateBy() ? " בזמן המסחר המחיר כאן מאחר בכ-" + lateBy() + " דקות." : "") + (d.problem ? " " + d.problem : "");
       if (need === "day") compare(d.rows || []);
-      buildRanges();
-      setRange(EX_DEFAULT[frame]);
-      if (st.fibPts && fibLines() && st.bars.length) {           // 2.68: the base's Fibonacci starts on screen, both points
-        const k = barAt(st.bars, st.fibPts.a.t);
-        if (k >= 0 && k < st.i0) { st.i0 = Math.max(0, k - 3); draw(); }
-      }
+      fitSize();
+      const def = (touchy ? EX_PHONE : EX_DEFAULT)[frame];
+      buildRanges(def);
+      fibSet();
+      setRange(def);
+      const was = st.i0;
+      if (st.fibEd) fibAll(); else fibInView();
+      if (st.i0 !== was) draw();
     }
+    // 2.121: today's candle follows the live price: the same day's candle takes the price now, and the day's high, low
+    // and volume so far; a new session adds its own candle. (Before, it stayed as it was when the chart was first opened.)
+    // Returns whether anything changed.
+    // only a price that came in the last minutes moves the candle: one kept from the morning never does
+    function chartQuote() { const q = S.quotes[r.symbol]; return q && q.price && Date.now() - (q.got || 0) < 6 * 60000 ? q : null; }
+    const liveOn = () => ((S.state && S.state.settings.ui) || {}).live_prices !== false;
+    // does its market trade now: as the live prices say or, when they are off, as the server said with the candles
+    const trading = () => { const m = liveOn() ? S.qMarkets[mkId] : null; return m && m.open !== undefined ? !!m.open : !!st.open; };
+    const lateBy = () => (mkId === "TA" ? 20 : (S.qMarkets[mkId] || {}).delay || 0);         // minutes
+    function withQuote() {
+      const q = chartQuote(), L = st.rows[st.rows.length - 1];
+      if (st.want === "hour" || !L || !q || !(q.price > 0) || !q.date) return false;
+      const day = String(q.date).slice(0, 10), last = String(L[0]).slice(0, 10);
+      // older; or a split the history does not have yet: the close before today is told in other units (a stock that
+      // really jumped 60% today is not one)
+      const ref = st.rows[st.rows.length - (day === last ? 2 : 1)], off = (a, b) => Math.abs(a / b - 1);
+      if (day < last || (q.prev_close && ref ? off(q.prev_close, ref[4]) > 0.3 : off(q.price, L[4]) > 0.5)) return false;
+      const hi = Math.max(q.price, q.high || 0), lo = Math.min(q.price, q.low || Infinity);
+      if (day === last) {
+        // a price older than the candles themselves (a source that is late) does not take them back
+        const when = q.time ? q.time * 1000 : q.got - (q.delay || lateBy()) * 60000;
+        if (when < st.at - (mkId === "TA" ? 22 : 1) * 60000) return false;
+        const n = [L[0], L[1], Math.max(L[2], hi), Math.min(L[3], lo), q.price, Math.max(L[5] || 0, q.volume || 0)];
+        if (n.every((v, i) => v === L[i])) return false;
+        st.rows[st.rows.length - 1] = n;
+      } else {
+        const o = q.open > 0 ? q.open : q.price;
+        st.rows.push([day, o, Math.max(hi, o), Math.min(lo, o), q.price, q.volume || 0]);
+      }
+      return true;
+    }
+    // the price now: the last candle's close; on the hours, whose candles do not follow it, the live price of today
+    function priceNow() {
+      const c = st.bars[st.bars.length - 1].c, q = st.want === "hour" && trading() ? chartQuote() : null;
+      return q && q.date && isToday(q, mkId) && Math.abs(q.price / c - 1) <= 0.5 ? q.price : c;
+    }
+    // is this candle still changing: the last one, its market open, and the day (or the hour) is the one now
+    function forming(b) {
+      if (b !== st.bars[st.bars.length - 1] || !trading()) return false;
+      const now = exNow(mkId);
+      if (String(b.t2).slice(0, 10) !== now.slice(0, 10)) return false;
+      const mins = (x) => +x.slice(11, 13) * 60 + +x.slice(14, 16);
+      return st.want !== "hour" || mins(now) - mins(b.t2) < 60;
+    }
+    function onLive() {
+      if (!svg.isConnected) { if (st.shown) LIVE_CHARTS.delete(onLive); return; }
+      if (st.busy || edDrag || fibDrag || st.grab || st.pending || !st.rows.length) return;        // not under a moving finger
+      const n0 = st.rows.length;
+      if (!withQuote()) {
+        if (st.want === "hour" && priceNow() !== st.nowV) soft(true);
+        else if (trading() !== st.was) showInfo();                       // the market closed: the candle is final
+        return;
+      }
+      const atEnd = st.v0 + st.vn >= st.bars.length - 1e-6;
+      st.by = {}; st.bars = barsOf(st.frame);
+      fibSet();
+      win(atEnd && st.rows.length > n0 ? st.bars.length - st.vn : st.v0, st.vn);          // a new day: the chart goes on to it
+      soft(true);
+    }
+    onLive.symbol = r.symbol; onLive.big = big; onLive.on = () => svg.getClientRects().length > 0;
+    onLive.again = () => {
+      if (!st.rows.length) return;
+      Object.assign(st.ma, maChoice(), ma5on ? { 5: true } : {}); st.mode = chartMode(); st.draw = loadDrawings(r.symbol);
+      if (maKey) maKeySay();
+      fibSet(); draw();
+    };
+    LIVE_CHARTS.add(onLive);
     // the chart's days against the days the scan worked on (its own source): any difference is shown, not hidden
     function compare(rows) {
       const c = r.chart;
       if (!c || !c.dates || !rows.length) { check.replaceChildren(); return; }
-      const byDay = new Map(rows.map((x) => [x[0], x]));
+      const wk = foundOn === "week";                              // the scan's candles are weeks: told by their last day
+      const byDay = new Map(wk ? exGroup(rows, "week").map((b) => [b.t2, [b.t2, b.o, b.h, b.l, b.c]]) : rows.map((x) => [x[0], x]));
       let n = 0, worst = 0, worstDay = null;
       c.dates.forEach((t, i) => {
         const x = byDay.get(t); if (!x) return;
@@ -5221,129 +6192,286 @@
         const gap = Math.abs(x[4] / c.closes[i] - 1) * 100;
         if (gap > worst) { worst = gap; worstDay = t; }
       });
-      if (!n) { check.replaceChildren(h("span", { class: "muted", text: "אין ימים משותפים להשוואה עם נתוני הסריקה." })); return; }
+      if (!n) { check.replaceChildren(h("span", { class: "muted", text: "אין " + unitsOf(wk) + " משותפים להשוואה עם נתוני הסריקה." })); return; }
       const same = worst < 0.05;
       check.replaceChildren(h("span", { class: same ? "up" : "neg", text: same
-        ? "✓ הגרף תואם את נתוני הסריקה: " + n + " ימי מסחר נבדקו, סגירה זהה בכולם."
-        : "⚠ הבדל מול נתוני הסריקה (" + (c.source || "") + "): עד " + fmtNum(worst, 2) + "% בסגירה (" + fmtDate(worstDay) + "), ב-" + n + " ימים שנבדקו. הגרף מציג את המקור שלו, בלי תיקון." }));
+        ? "✓ הגרף תואם את נתוני הסריקה: " + n + (wk ? " שבועות" : " ימי מסחר") + " נבדקו, סגירה זהה בכולם."
+        : "⚠ הבדל מול נתוני הסריקה (" + (c.source || "") + "): עד " + fmtNum(worst, 2) + "% בסגירה (" + fmtDate(worstDay) + "), ב-" + n + " " + unitsOf(wk) + " שנבדקו. הגרף מציג את המקור שלו, בלי תיקון." }));
     }
+    // the average of the chosen frame's closes (n days, when the days are shown as weeks), as known at that candle's end
     function ma(n, k) {
-      if (k + 1 < n) return null;
-      let sum = 0; for (let j = k - n + 1; j <= k; j++) sum += st.bars[j].c;
-      return sum / n;
+      const B = barsOf(st.want);
+      if (st.cumOf !== B) { let c = 0; st.cum = [0]; for (const b of B) st.cum.push(c += b.c); st.cumOf = B; }
+      const e = st.frame === st.want ? k : barAt(B, st.bars[k].t2);
+      return e + 1 < n ? null : (st.cum[e + 1] - st.cum[e + 1 - n]) / n;
     }
-    function draw() {
+    // labels in a column: each as near its own height as it can be with none on another; when there is no room, the least
+    // important one that was pushed too far is left out (its line stays)
+    function spread(tags, gap, far, top, bottom) {
+      let list = tags.slice().sort((p, q) => p.y - q.y);
+      for (;;) {
+        const groups = [];
+        for (const t of list) {
+          groups.push({ sum: t.y, n: 1, its: [t] });
+          for (;;) {
+            const g = groups[groups.length - 1], p = groups[groups.length - 2];
+            const at = (x) => Math.min(Math.max(x.sum / x.n, top + (x.n - 1) * gap / 2), bottom - (x.n - 1) * gap / 2);
+            if (!p || at(p) + (p.n - 1) * gap / 2 + gap <= at(g) - (g.n - 1) * gap / 2) break;
+            groups.pop(); p.sum += g.sum; p.n += g.n; p.its.push(...g.its);
+          }
+        }
+        for (const g of groups) {
+          const c = Math.min(Math.max(g.sum / g.n, top + (g.n - 1) * gap / 2), bottom - (g.n - 1) * gap / 2);
+          g.its.forEach((t, i) => { t.ly = c + (i - (g.n - 1) / 2) * gap; });
+        }
+        const off = list.filter((t) => Math.abs(t.ly - t.y) > (t.pri <= 2 ? far * 2.5 : far));
+        if (!off.length) return list;
+        // from the crowded groups holding a pushed label: the least important
+        const crowd = groups.filter((g) => g.its.some((t) => off.includes(t))).flatMap((g) => g.its);
+        const drop = crowd.reduce((w, t) => (t.pri > w.pri || (t.pri === w.pri && Math.abs(t.ly - t.y) > Math.abs(w.ly - w.y)) ? t : w));
+        if (list.length < 2) return list;
+        list = list.filter((t) => t !== drop);
+      }
+    }
+    // the dates under the chart stand where a day, week, month or year begins
+    function dateMarks(B, x, gap) {
+      const day = (t) => t.slice(0, 10), wk = (t) => { const d = new Date(day(t) + "T00:00:00Z"); return new Date(d.getTime() - d.getUTCDay() * 864e5).toISOString().slice(0, 10); };
+      const dm = (t) => t.slice(8, 10) + "/" + t.slice(5, 7);
+      const month = (k) => (t) => { const m = +t.slice(5, 7) - 1; return t.slice(0, 4) + "-" + Math.floor(m / k); };
+      const my = (t) => (t.slice(5, 7) === "01" ? t.slice(0, 4) : EX_MONTHS[+t.slice(5, 7) - 1]);      // a month by its name: "10/26" read as a day
+      const year = (k) => (t) => String(Math.floor(+t.slice(0, 4) / k));
+      const units = [[day, dm], [wk, dm], [month(1), my], [month(3), my], [month(6), my], [year(1), (t) => t.slice(0, 4)], [year(2), (t) => t.slice(0, 4)], [year(5), (t) => t.slice(0, 4)], [year(10), (t) => t.slice(0, 4)]];
+      // 2.124: the same unit as long as the zoom is the same: a chart that is only moved keeps its dates (weeks do not turn into months)
+      const zoom = [st.frame, Math.round(st.vn), W, Math.round(gap)].join(), kept = st.unit && st.unit.zoom === zoom && (st.grab || st.held) ? st.unit.i : -1, prev = st.i0 > 0 ? st.bars[st.i0 - 1] : null;
+      let out = [];
+      for (let u = Math.max(0, kept); u < units.length; u++) {
+        const [key, word] = units[u];
+        out = [];
+        for (let i = 1; i < B.length; i++) if (key(B[i].t) !== key(B[i - 1].t)) out.push([i, word(B[i].t)]);
+        st.unit = { zoom: zoom, i: u };
+        let tight = false;
+        for (let i = 1; i < out.length && u !== kept; i++) if (x(out[i][0]) - x(out[i - 1][0]) < gap * 0.72) { tight = true; break; }
+        if (u === kept || (!tight && out.length * gap <= (W - pad.l - pad.r) * 1.25)) {
+          // a unit that begins with the first candle: its word too, when there is room for it
+          if (prev && key(B[0].t) !== key(prev.t) && (!out.length || x(out[0][0]) - Math.max(gap * 0.3, x(0)) >= gap * 0.72)) out.unshift([0, word(B[0].t)]);
+          break;
+        }
+      }
+      if (!out.length) { const i = st.v0 - st.i0 > 0.5 && B.length > 1 ? 1 : 0; out = [[i, st.frame === "year" ? B[i].k : B[i].t.slice(0, 10).split("-").reverse().join("/")]]; }
+      return out;
+    }
+    // dt 0: the chart as it has to be, at once, everything on it measured. Else a frame of a movement, dt seconds after the one
+    // before it: the camera goes some of its way, and nothing is measured again (that is what a frame would wait for). Returns
+    // whether it still has a way to go
+    function paint(dt) {
+      if (st.grab) carry();
       while (svg.firstChild) svg.removeChild(svg.firstChild);
       const B = st.bars.slice(st.i0, st.i1), n = B.length;
       st.n = n;
-      if (!n) { info.replaceChildren(); return; }
+      if (!n) { info.replaceChildren(); st.infoKey = null; return false; }
       const plan = r.plan, pbk = r.pb || {};
-      let lo = Math.min(...B.map((b) => b.l)), hi = Math.max(...B.map((b) => b.h));
+      let lo = Infinity, hi = -Infinity, topV = 1;
+      for (const b of B) { if (b.l < lo) lo = b.l; if (b.h > hi) hi = b.h; if (b.v > topV) topV = b.v; }
+      st.visHi = hi; st.visLo = lo;
       const levels = [];
-      if (plan) { if (plan.target > 0) levels.push([plan.target, "target", "יעד"]); levels.push([plan.entry, "entry", "כניסה"]); if (plan.stop > 0) levels.push([plan.stop, "stop", "סטופ"]); }
+      if (plan) { if (plan.target > 0) levels.push([plan.target, "target", "יעד"]); levels.push(sellsHigher(plan) ? [plan.limit, "entry", "מכירה"] : [plan.entry, "entry", "כניסה"]); if (plan.stop > 0) levels.push([plan.stop, "stop", "סטופ"]); }
       if (r.group !== "base" && pbk.low && pbk.high) levels.push(r.group === "short" ? [pbk.high, "res", "שיא התיקון"] : [pbk.low, "res", "תחתית התיקון"]);
       if (r.group === "base" && pbk.high) levels.push([pbk.high, "res", "שיא הדשדוש"]);
-      if (r.group !== "base" && pbk.fib && fibLines()) for (const [lv, p] of pbk.fib.levels) levels.push([p, "fib", "פיבונאצ'י " + lv + "%"]);
       for (let q = levels.length - 1; q > 0; q--) if (levels.slice(0, q).some(([v]) => Math.abs(v - levels[q][0]) < 1e-9)) levels.splice(q, 1);   // the stop is the correction's low: one line
-      const near = (v) => v > lo * 0.85 && v < hi * 1.18;
+      const near = (v) => v > lo * 0.85 && v < hi * 1.18, low0 = lo;
+      if (st.i1 >= st.bars.length && near(priceNow())) { lo = Math.min(lo, priceNow()); hi = Math.max(hi, priceNow()); }
       for (const [v] of levels) if (near(v)) { lo = Math.min(lo, v); hi = Math.max(hi, v); }
       for (const d of st.draw) for (const p of (d.type === "hline" ? [d.p] : [d.a.p, d.b.p])) if (near(p)) { lo = Math.min(lo, p); hi = Math.max(hi, p); }
       for (const p of [(st.alerts || {}).above, (st.alerts || {}).below]) if (p && near(p)) { lo = Math.min(lo, p); hi = Math.max(hi, p); }
-      const fibOn = !!(st.fibPts && fibLines()), fibLv = fibOn ? fibLevelsOf(st.fibPts) : [];
-      for (const [, v] of fibLv) if (near(v)) { lo = Math.min(lo, v); hi = Math.max(hi, v); }
-      if (baseFib) fibReset.hidden = !(fibOn && big && JSON.stringify(st.fibPts) !== JSON.stringify(fibAuto(baseFib)));
-      st.lv = levels; st.visHi = Math.max(...B.map((b) => b.h)); st.visLo = Math.min(...B.map((b) => b.l));
+      const look = fibLook(), fibOn = !!(st.fibPts && fibLines()), fibLv = fibOn ? fibLevelsOf(st.fibPts, look) : [];
+      const fibEndsIn = !fibOn ? [] : [[st.fibPts.a, st.fibPts.b.p > st.fibPts.a.p], [st.fibPts.b, st.fibPts.b.p < st.fibPts.a.p]].filter(([q, bottom]) => { const k = fibBar(q, bottom); return k >= st.i0 && k < st.i1; }).map(([q]) => q.p);
+      for (const v of fibEndsIn.concat(fibLv.map((q) => q.v))) if (near(v)) { lo = Math.min(lo, v); hi = Math.max(hi, v); }
+      st.lv = levels;
       if (st.ed && st.ed.price > 0) { lo = Math.min(lo, st.ed.price); hi = Math.max(hi, st.ed.price); }
-      const m = (hi - lo) * 0.05 || hi * 0.02; lo -= m; hi += m;
+      const lo0 = lo, hi0 = hi, m = (hi - lo) * 0.05 || hi * 0.02; lo -= m; hi += m;
+      if (lo < 0 && low0 > 0) lo = 0;                            // 2.121: a price is never under zero
       st.autoLo = lo; st.autoHi = hi;
-      if (st.yz) { lo = st.yz.lo; hi = st.yz.hi; }               // 2.63: the price zoomed by hand (two fingers on the axis)
-      const slot = (W - pad.l - pad.r) / n, x = (i) => pad.l + (i + 0.5) * slot, y = (v) => pad.t + (1 - (v - lo) / (hi - lo)) * (pb - pad.t);
+      // the letters actually on this screen (the phone's text size)
+      if (!dt || !st.chW) {
+        const probe = s("text", { class: "pc-val" }); probe.textContent = "0000000000"; svg.append(probe);
+        let len = 0; try { len = probe.getComputedTextLength() / 10; } catch (e) { len = 0; }
+        probe.remove(); wordW.clear();
+        st.chW = len > 0 ? len : 7.4;
+      }
+      const chW = st.chW, kk = Math.max(1, chW / 7.4);          // kk: how much larger than the usual text
+      st.kk = kk;
+      const wordOf = (t, guess) => {                             // a word's width; on the move, as it was measured
+        let w = wordW.get(t.textContent) || 0;
+        if (!w) { try { w = t.getComputedTextLength(); } catch (e) { w = 0; } if (w > 0) wordW.set(t.textContent, w); }
+        return w > 0 ? w : guess;
+      };
+      // what the camera is asked to show: what fits the candles, or what was there before the chart was moved (holdRange); and the
+      // axis is as wide as its longest price
+      const long = (a, b, v) => Math.max(46, Math.ceil(Math.max(f(b).length, f(a).length, f(B[n - 1].c).length, ...levels.map(([q]) => (near(q) ? f(q).length : 0)), big ? shortVol(v).length : 0) * chW + 13));
+      const T = { lo: lo, hi: hi, lo0: lo0, hi0: hi0, vol: topV, r: long(lo, hi, topV) }, to = fibDrag && st.held ? st.held : st.held ? (st.held = holdRange(st.held, T, !!st.grab)) : T;
+      const want = { lo: to.lo, hi: to.hi, vol: to.vol, r: to.r };
+      if (st.yz) {                                               // 2.63: the price zoomed by hand (two fingers on the axis)
+        const z = holdY(st.yz), was = st.yzWas;
+        if (dt && was && cam.lo) { cam.lo.v += st.yz.lo - was.lo; cam.hi.v += st.yz.hi - was.hi; }      // the finger's own way: at once
+        if (!st.busy && !st.grab) st.yz = z;
+        st.yzWas = st.yz; want.lo = z.lo; want.hi = z.hi; want.r = st.held ? Math.max(st.held.r, long(z.lo, z.hi, to.vol)) : long(z.lo, z.hi, to.vol);
+      } else st.yzWas = null;
+      let going = false;
+      const per = { lo: (pb - pad.t) / (want.hi - want.lo), vol: (vb - vt) / want.vol, r: 1 };          // points of the screen for one unit
+      per.hi = per.lo;
+      if (dt && cam.lo && cam.hi.v > cam.lo.v) { glideRange(cam.lo, cam.hi, want.lo, want.hi, dt); glideScale(cam.vol, want.vol, dt); glideTo(cam.r, want.r, dt, GLIDE); }
+      for (const k of ["lo", "hi", "vol", "r"]) {
+        const c = cam[k];
+        if (dt && c && (Math.abs(c.v - want[k]) * per[k] > 0.15 || Math.abs(c.d) * per[k] > 3)) going = true; else cam[k] = { v: want[k], d: 0 };
+      }
+      if (!(cam.hi.v > cam.lo.v)) { cam.lo = { v: want.lo, d: 0 }; cam.hi = { v: want.hi, d: 0 }; }
+      lo = cam.lo.v; hi = cam.hi.v; pad.r = cam.r.v;
+      const maxV = cam.vol.v;
+      const slot = (W - pad.l - pad.r) / st.vn, x = (i) => pad.l + (st.i0 + i + 0.5 - st.v0) * slot, y = (v) => pad.t + (1 - (v - lo) / (hi - lo)) * (pb - pad.t);
       st.geo = { slot: slot, x: x, y: y, lo: lo, hi: hi, price: (py) => lo + (1 - (py - pad.t) / (pb - pad.t)) * (hi - lo) };
-      const maxV = Math.max(1, ...B.map((b) => b.v)), vy = (v) => vb - (v / maxV) * (vb - vt);
-      const shown = levels.filter(([v]) => v >= lo && v <= hi);
-      const ticks = niceTicks(lo, hi, big ? Math.max(6, Math.round((pb - pad.t) / (phoneBig ? 22 : 26))) : 6);
+      const dpr = window.devicePixelRatio || 1, half = Math.max(0, Math.round(Math.min(15, slot * 0.7) * dpr / 2 - 0.5));
+      // a candle is an odd number of screen dots wide and stands on whole ones; all of them move together, so the gaps between
+      // them stay the same when the chart moves
+      const bw = (2 * half + 1) / dpr, off0 = Math.round((pad.l - st.v0 * slot) * dpr), px = (i) => (off0 + Math.floor((st.i0 + i + 0.5) * slot * dpr) + 0.5) / dpr;
+      const vy = (v) => vb - (v / maxV) * (vb - vt);
+      const inside = (v) => v >= lo && v <= hi;
+      const barX = (t) => x(barAt(st.bars, t) - st.i0), endX = W - pad.r;
+      // the ruler's levels at their heights: every level that was marked has its line, unless it falls on a more important one.
+      // The words need room: when his range is only a few points high (years on the screen) its two ends have theirs, one
+      // over the line and one under it, and the middle has none
+      const fibY = (q) => y(st.fibPts.b.p - (st.fibPts.b.p - st.fibPts.a.p) * q), fibTall = fibOn ? Math.abs(fibY(0.618) - fibY(0.382)) : 0;
+      const fibRank = (q) => (q === 0.382 || q === 0.618 ? 0 : q === 0 || q === 1 ? 1 : q === 0.5 ? 2 : 3), fibTwo = fibLv.filter((q) => !fibRank(q.r)).length === 2;
+      const fibShow = [];
+      for (const q of fibLv.filter((z) => inside(z.v)).sort((p, z) => fibRank(p.r) - fibRank(z.r))) if (!fibRank(q.r) || !fibShow.some((z) => Math.abs(y(z.v) - y(q.v)) < 4)) fibShow.push(q);
+      const fibBands = !fibOn || look.fill === "none" ? [] : look.fill === "range" ? [[fibY(0.382), fibY(0.618), (fibLv.find((q) => inFibRange(q.r)) || { c: "violet" }).c]] : [];
+      if (fibOn && look.fill === "all") for (let i = 1; i < fibLv.length; i++) {
+        const c = fibLv[i].c, last = fibBands[fibBands.length - 1];
+        if (last && last[2] === c) last[1] = y(fibLv[i].v); else fibBands.push([y(fibLv[i - 1].v), y(fibLv[i].v), c]);
+      }
+      const fibWords = () => {                                   // 0.382 (150.45): the price on the line itself
+        const ends = fibShow.filter((q) => !fibRank(q.r)).map((q) => y(q.v)), slim = ends.length === 2 && fibTall < 14 * kk, low = Math.max(...ends);
+        return fibShow.filter((q) => q.r !== 0.5 || !fibTwo || fibTall >= 29 * kk).map((q) => ({ y: y(q.v) + (slim && !fibRank(q.r) && y(q.v) === low ? 12 * kk : -4), pri: [3, 4, 6, 7][fibRank(q.r)], kind: "fib", hue: q.c, word: fibWord(q.r, look) + (look.price ? " (" + f(q.v) + ")" : "") }));
+      };
+      const shown = levels.filter(([v]) => inside(v));
+      // its words stand before the move's first point, off the candles that are being looked at; the lines start with them
+      const fibA = fibOn ? x(fibBar(st.fibPts.a, st.fibPts.b.p > st.fibPts.a.p) - st.i0) : 0, fibB = fibOn ? x(fibBar(st.fibPts.b, st.fibPts.b.p < st.fibPts.a.p) - st.i0) : 0;
+      const fibW = Math.max(0, ...fibWords().map((q) => q.word.length * 6.4 * kk + 10)), fibX0 = Math.max(pad.l, Math.min(fibA, fibB, W - pad.r) - fibW);
+      const ticks = niceTicks(lo, hi, big ? Math.max(5, Math.round((pb - pad.t) / (phoneBig ? 34 : 32))) : 5);
       const tstep = ticks.length > 1 ? ticks[1] - ticks[0] : 0;
+      // the price now (the last candle's close), then the plan, the alerts, the user's lines, the ruler: one column of
+      // labels on the axis, each at its own height or as near as there is room
+      const lastBar = st.bars[st.bars.length - 1], before = st.want === "hour" ? (chartQuote() || {}).prev_close || null : st.rows.length > 1 ? st.rows[st.rows.length - 2][4] : null;
+      st.dayRef = before;
+      const nowV = st.nowV = priceNow(), nowDir = before === null ? "flat" : nowV > before ? "up" : nowV < before ? "down" : "flat";
+      const PRI = { target: 2, entry: 2, stop: 2, res: 4 };
+      const tags = [];
+      if (inside(nowV)) tags.push({ v: nowV, y: y(nowV), pri: 1, kind: "now " + nowDir, fill: true });
+      for (const [v, kind, word] of shown) {
+        if (inside(nowV) && Math.abs(v - nowV) < 1e-9) { tags[0].also = kind; continue; }       // the same price: one label
+        tags.push({ v: v, y: y(v), pri: PRI[kind] || 5, kind: kind, word: word, fill: kind === "target" || kind === "stop" || kind === "entry" });
+      }
+      for (const side of ["above", "below"]) { const v = (st.alerts || {})[side]; if (v && inside(v) && !(st.ed && st.ed.from === side)) tags.push({ v: v, y: y(v), pri: 3, kind: "alert" }); }
+      for (const d of st.draw) if (d.type === "hline" && inside(d.p)) tags.push({ v: d.p, y: y(d.p), pri: 5, kind: "mine" });
+      const placed = spread(tags, 17 * kk, 20 * kk, pad.t + 2, pb - 8);
       if (big && tstep) {
         const lead = Math.round(tstep / Math.pow(10, Math.floor(Math.log10(tstep) + 1e-9)));
         let parts = lead === 2 ? 4 : 5;
         if ((pb - pad.t) * (tstep / parts) / (hi - lo) < 4) parts = 2;
         const ms = tstep / parts;
-        for (let v = Math.ceil(lo / ms) * ms; v <= hi; v += ms) {
-          if (Math.abs(v / tstep - Math.round(v / tstep)) < 1e-6) continue;
-          svg.append(s("line", { class: "pc-axtick minor", x1: W - pad.r, x2: W - pad.r + 3, y1: y(v), y2: y(v) }));
-        }
+        let d = "";
+        for (let v = Math.ceil(lo / ms) * ms; v <= hi; v += ms) if (Math.abs(v / tstep - Math.round(v / tstep)) >= 1e-6) d += "M" + r3(endX) + " " + r3(y(v)) + "h3";
+        if (d) svg.append(s("path", { class: "pc-axtick minor", d: d, fill: "none" }));
+      }
+      if (ticks.length) {
+        svg.append(s("path", { class: "pc-grid", d: ticks.map((v) => "M" + pad.l + " " + r3(y(v)) + "H" + r3(endX)).join(""), fill: "none" }));
+        if (big) svg.append(s("path", { class: "pc-axtick", d: ticks.map((v) => "M" + r3(endX) + " " + r3(y(v)) + "h5").join(""), fill: "none" }));
       }
       for (const v of ticks) {
-        const every2 = !big || !tstep || Math.abs(v / (2 * tstep) - Math.round(v / (2 * tstep))) < 1e-6;    // dense labels: a grid line at every other
-        if (every2) svg.append(s("line", { class: "pc-grid", x1: pad.l, x2: W - pad.r, y1: y(v), y2: y(v) }));
-        if (big) svg.append(s("line", { class: "pc-axtick", x1: W - pad.r, x2: W - pad.r + 5, y1: y(v), y2: y(v) }));
-        if (shown.some(([lv]) => Math.abs(y(lv) - y(v)) < 13)) continue;
-        if (fibLv.some(([, fv]) => fv >= lo && fv <= hi && Math.abs(y(fv) - y(v)) < 13)) continue;
-        if (big && st.yz && y(v) > pb - 32) continue;          // the "auto" button sits there
-        if ([(st.alerts || {}).above, (st.alerts || {}).below, st.ed && st.ed.price].some((av) => av && Math.abs(y(av) - y(v)) < 13)) continue;
+        if (placed.some((t) => Math.abs(t.ly - y(v)) < 16 * kk)) continue;               // where a label really stands
+        if (big && st.yz && y(v) > pb - 34) continue;          // the "auto" button sits there
+        if (st.ed && Math.abs(y(st.ed.price) - y(v)) < 16) continue;
         const t = s("text", { class: "pc-ylab", x: W - pad.r + 8, y: y(v) + 4 }); t.textContent = f(v); svg.append(t);
       }
-      const every = Math.max(1, Math.ceil(n / Math.max(3, Math.min(9, Math.floor((W - pad.l - pad.r) / 78)))));   // a date label per ~78 units: no overlap on a phone
-      for (let i = 0; i < n; i += every) {
-        svg.append(s("line", { class: "pc-grid v", x1: x(i), x2: x(i), y1: pad.t, y2: vb }));
-        const b = B[i], t = s("text", { class: "pc-xlab", x: x(i), y: vb + 18, "text-anchor": "middle" });
-        t.textContent = st.frame === "hour" ? b.t.slice(8, 10) + "/" + b.t.slice(5, 7) + " " + b.t.slice(11, 16)
-          : st.frame === "year" ? b.k : st.frame === "month" ? b.k.slice(5) + "/" + b.k.slice(2, 4) : b.t.slice(8, 10) + "/" + b.t.slice(5, 7) + "/" + b.t.slice(2, 4);
-        svg.append(t);
+      const marks = dateMarks(B, x, (touchy ? 52 : 74) * kk).filter(([i]) => x(i) >= pad.l && x(i) <= endX);
+      if (marks.length) svg.append(s("path", { class: "pc-grid v", d: marks.map(([i]) => "M" + r3(x(i)) + " " + pad.t + "V" + vb).join(""), fill: "none" }));
+      for (const [i, word] of marks) {
+        const half = word.length * 3.6 * kk;                   // never cut at the edge
+        const t = s("text", { class: "pc-xlab" + (/^\d{4}$/.test(word) ? " year" : ""), x: r1(Math.min(W - half - 2, Math.max(half + 2, x(i)))), y: vb + 17, "text-anchor": "middle" });
+        t.textContent = word; svg.append(t);
       }
       svg.append(s("line", { class: "pc-axis", x1: pad.l, x2: W - pad.r, y1: pb, y2: pb }));
       const clipId = "pc-clip-" + uid;
       const defs = s("defs"), cp = s("clipPath", { id: clipId });
-      cp.append(s("rect", { x: 0, y: pad.t - 1, width: W - pad.r, height: pb - pad.t + 2 })); defs.append(cp); svg.append(defs);
+      cp.append(s("rect", { x: 0, y: pad.t - 1, width: endX, height: pb - pad.t + 2 }));
+      const cv = s("clipPath", { id: clipId + "v" }); cv.append(s("rect", { x: 0, y: vt - 1, width: endX, height: vb - vt + 1 }));
+      defs.append(cp, cv); svg.append(defs);
       const clip = "url(#" + clipId + ")";
+      const fibL = look.wide ? pad.l : fibX0;
+      for (const [y0, y1, c] of fibBands) svg.append(s("rect", { class: "pc-fibzone fc-" + c, x: fibL, y: Math.min(y0, y1), width: Math.max(0, W - pad.r - fibL), height: Math.max(1, Math.abs(y1 - y0)), "clip-path": clip }));      // the range itself, a light band behind the candles
       const g = s("g", { "clip-path": clip }); svg.append(g);
-      drawOHLC(g, st.mode, { open: B.map((b) => b.o), high: B.map((b) => b.h), low: B.map((b) => b.l), close: B.map((b) => b.c) }, x, y, Math.max(1, Math.min(14, slot * 0.66)));
-      const maColor = EX_MA_COLOR;
-      for (const nn of [5, 20, 50, 200]) {
+      if (st.mode === "candles") drawOHLC(g, st.mode, { open: B.map((b) => b.o), high: B.map((b) => b.h), low: B.map((b) => b.l), close: B.map((b) => b.c) }, px, y, bw);
+      else { const a = Math.max(0, st.i0 - 1); drawOHLC(g, st.mode, { close: st.bars.slice(a, st.i1 + 1).map((b) => b.c) }, (i) => x(a - st.i0 + i), y, bw); }      // on to the edges, also inside a candle
+      for (const nn of [200, 100, 50, 20, 5]) {                    // the short ones on top
         if (!st.ma[nn]) continue;
         let d = "", pen = false;
-        for (let i = 0; i < n; i++) { const v = ma(nn, st.i0 + i); if (v === null) { pen = false; continue; } d += (pen ? "L" : "M") + x(i).toFixed(1) + " " + y(v).toFixed(1); pen = true; }
-        if (d) svg.append(s("path", { d: d, fill: "none", stroke: maColor[nn], "stroke-width": 1.4, opacity: 0.9, "clip-path": clip }));
+        // from the candle before the first to the one after the last, so the line does not end inside the chart
+        for (let i = st.i0 > 0 ? -1 : 0; i < n + 1 && st.i0 + i < st.bars.length; i++) { const v = ma(nn, st.i0 + i); if (v === null) { pen = false; continue; } d += (pen ? "L" : "M") + r1(x(i)) + " " + r1(y(v)); pen = true; }
+        if (d) svg.append(s("path", { class: "pc-ma m" + nn, d: d, "clip-path": clip }));
       }
-      for (let i = 0; i < n; i++) {
-        const b = B[i];
-        svg.append(s("rect", { class: "pc-vol " + (b.c >= b.o ? "up" : "down"), x: x(i) - Math.max(0.5, slot * 0.33), y: vy(b.v), width: Math.max(1, slot * 0.66), height: Math.max(0.5, vb - vy(b.v)) }));
+      const vols = { up: "", down: "" };
+      for (let i = 0; i < n; i++) { const b = B[i], hv = Math.max(0.5, vb - vy(b.v)); if (hv > 0) vols[b.c >= b.o ? "up" : "down"] += "M" + r3(px(i) - bw / 2) + " " + vb + "v-" + r3(hv) + "h" + r3(bw) + "v" + r3(hv) + "z"; }
+      for (const cls of ["up", "down"]) if (vols[cls]) svg.append(s("path", { class: "pc-vol " + cls, d: vols[cls], "clip-path": "url(#" + clipId + "v)" }));
+      if (big) { const t = s("text", { class: "pc-ylab vol", x: W - pad.r + 6, y: vt + 9 }); t.textContent = shortVol(want.vol); svg.append(t); }      // the top of the volume's strip
+      // the plan's and the pattern's levels: the line at the exact price, the words on the left, the price on the axis
+      for (const [v, kind] of shown) svg.append(s("line", { class: "pc-" + kind, x1: pad.l, x2: W - pad.r, y1: y(v), y2: y(v) }));
+      if (inside(nowV)) svg.append(s("line", { class: "pc-now " + nowDir, x1: pad.l, x2: W - pad.r, y1: y(nowV), y2: y(nowV) }));
+      const words = shown.map(([v, kind, word]) => ({ y: y(v) - 5, pri: PRI[kind] || 5, kind: kind, word: word }));
+      const bells = ["above", "below"].map((side) => (st.alerts || {})[side]).filter((v) => v && inside(v)).map((v) => y(v));      // an alert's button stands above its line
+      const stood = [];                                          // where the plan's words really stand: the ruler's keep off them
+      for (const w of spread(words, 14 * kk, 9 * kk, pad.t + 8, pb - 4)) {
+        const under = bells.some((by) => w.ly > by - (phoneBig ? 30 : 23) && w.ly < by + 12);
+        const t = s("text", { class: "pc-tag " + w.kind, x: pad.l + 4 + (under ? Math.round(150 * kk) : 0), y: w.ly }); t.textContent = w.word; svg.append(t);
+        stood.push([w.ly, +t.getAttribute("x") + wordOf(t, w.word.length * 7 * kk)]);
       }
-      // the plan's and the pattern's levels, labels nudged apart so they never sit on each other
-      const marks = shown.map(([v, kind, word]) => ({ v: v, kind: kind, word: word, ly: y(v) })).sort((a, b) => a.ly - b.ly);
-      for (let q = 1; q < marks.length; q++) if (marks[q].ly - marks[q - 1].ly < 14) marks[q].ly = marks[q - 1].ly + 14;
-      for (const M of marks) {
-        svg.append(s("line", { class: "pc-" + M.kind, x1: pad.l, x2: W - pad.r, y1: y(M.v), y2: y(M.v) }));
-        const t = s("text", { class: "pc-val " + M.kind, x: W - pad.r + 8, y: M.ly + 4 }); t.textContent = f(M.v); svg.append(t);
-        const w = s("text", { class: "pc-tag " + M.kind, x: pad.l + 4, y: y(M.v) - 4 }); w.textContent = M.word; svg.append(w);
+      for (const by of bells) stood.push([by - 8, pad.l + Math.round(150 * kk)]);
+      for (const t of placed) {
+        const gx = W - pad.r;
+        if (Math.abs(t.ly - t.y) > 3) svg.append(s("line", { class: "pc-lead " + t.kind, x1: gx, y1: t.y, x2: gx + 5, y2: t.ly }));     // pushed aside: tied to its own height
+        if (t.fill) svg.append(s("rect", { class: "pc-box " + t.kind + (t.also ? " also-" + t.also : ""), x: gx + 4, y: t.ly - 8 * kk, width: pad.r - 5, height: 16 * kk, rx: 3 }));
+        const txt = s("text", { class: (t.kind === "mine" ? "ex-draw-val" : "pc-val " + t.kind) + (t.fill ? " on" : ""), x: gx + (t.fill ? 4 + (pad.r - 5) / 2 : 8), y: t.ly + 4.5 * kk, "text-anchor": t.fill ? "middle" : "start" });
+        txt.textContent = f(t.v); svg.append(txt);
       }
       // the user's lines
-      const xt = (t) => { const k = barAt(st.bars, t) - st.i0; return x(k); };
-      // 2.68: the base's Fibonacci - from its first point to the right edge, a line a level; the two points can be dragged
+      const xt = barX;
+      // the ruler: a line from the move's start to its end, and from there to the right edge, over the correction of now, a
+      // line a level. The two points can be dragged on the full screen: a mouse at once, a finger after a tap on one of them
       st.fibGeo = null;
       if (fibOn) {
-        const P = st.fibPts, xa = xt(P.a.t), xb = xt(P.b.t), x0 = Math.max(pad.l, Math.min(xa, xb));
-        let lastY = -99;
-        for (const [lv, v] of fibLv.slice().sort((p1, p2) => p2[1] - p1[1])) {
-          if (v < lo || v > hi) continue;
-          svg.append(s("line", { class: "pc-fib", x1: x0, x2: W - pad.r, y1: y(v), y2: y(v), "clip-path": clip }));
-          const w = s("text", { class: "pc-tag fib", x: Math.min(W - pad.r - 60, x0 + 4), y: y(v) - 3 }); w.textContent = lv + "%"; svg.append(w);
-          let ly = y(v) + 4;
-          if (ly - lastY < 14) ly = lastY + 14;
-          if (marks.some((M) => Math.abs(M.ly + 4 - ly) < 13)) continue;          // a plan or base line already says this price
-          lastY = ly;
-          const t = s("text", { class: "pc-val fib", x: W - pad.r + 8, y: ly }); t.textContent = f(v); svg.append(t);
+        const P = st.fibPts;
+        for (const q of fibShow) svg.append(s("line", { class: "pc-fib fc-" + q.c + " w" + look.w + " " + look.line, x1: fibL, x2: W - pad.r, y1: y(q.v), y2: y(q.v), "clip-path": clip }));
+        for (const q of spread(fibWords(), 13 * kk, 9 * kk, pad.t + 6, pb - 2)) {
+          const off = Math.max(0, ...stood.filter(([sy]) => Math.abs(sy - q.ly) < 13 * kk).map(([, sx]) => sx + 6));
+          const w = s("text", { class: "pc-tag fib fc-" + q.hue, x: Math.min(W - pad.r - q.word.length * 6.4 * kk - 2, Math.max(off, fibX0 + 4)), y: q.ly }); w.textContent = q.word; svg.append(w);
         }
-        svg.append(s("line", { class: "pc-fib diag", x1: xa, y1: y(P.a.p), x2: xb, y2: y(P.b.p), "clip-path": clip }));
-        const rr = big ? (phoneBig ? 9 : 6) : 3.5;
-        for (const k of ["a", "b"]) svg.append(s("circle", { class: "fib-pt" + (big ? " grab" : "") + (fibDrag && fibDrag.which === k ? " on" : ""), cx: xt(P[k].t), cy: y(P[k].p), r: rr, "clip-path": clip }));
-        st.fibGeo = { a: [xa, y(P.a.p)], b: [xb, y(P.b.p)] };
+        if (look.diag || st.fibEd) svg.append(s("line", { class: "pc-fib diag", x1: fibA, y1: y(P.a.p), x2: fibB, y2: y(P.b.p), "clip-path": clip }));
+        const open = big && (!touchy || st.fibSel), rr = st.fibEd ? (touchy ? 10 : 7) : open ? (touchy ? 9 : 6) : 3.5;
+        for (const [k, cx] of [["a", fibA], ["b", fibB]]) {
+          if (st.fibEd && touchy && !st.pick) svg.append(s("circle", { class: "fib-halo", cx: cx, cy: y(P[k].p), r: 21, "clip-path": clip }));
+          svg.append(s("circle", { class: "fib-pt" + (open ? " grab" : "") + (fibDrag && fibDrag.which === k ? " on" : ""), cx: cx, cy: y(P[k].p), r: rr, "clip-path": clip }));
+        }
+        st.fibGeo = { a: [fibA, y(P.a.p)], b: [fibB, y(P.b.p)] };
+        if (fibDrag && fibDrag.moved) {                          // what the finger hides: the day and the price under it, beside it
+          const q = P[fibDrag.which], [cx, cy] = st.fibGeo[fibDrag.which], word = fmtDate(q.t, true) + "  " + f(q.p), bw2 = word.length * 7.2 * kk + 14, bh = 22 * kk;
+          const bx = Math.min(W - pad.r - bw2 - 2, Math.max(pad.l + 2, cx - bw2 / 2)), by = cy - 34 - bh > pad.t ? cy - 34 - bh : Math.min(pb - bh, cy + 30);
+          svg.append(s("rect", { class: "fib-read", x: bx, y: by, width: bw2, height: bh, rx: 5 }));
+          const t = s("text", { class: "fib-readt", x: bx + bw2 / 2, y: by + 15.5 * kk, "text-anchor": "middle" }); t.textContent = word; svg.append(t);
+        }
       }
+      if (st.pick && st.pick.a) { const q = st.pick.a; svg.append(s("circle", { class: "fib-pt on", cx: x(barAt(st.bars, q.t) - st.i0), cy: y(q.p), r: touchy ? 10 : 7, "clip-path": clip })); }
       for (const d of st.draw) {
         if (d.type === "hline") {
           if (d.p < lo || d.p > hi) continue;
           svg.append(s("line", { class: "ex-draw", x1: pad.l, x2: W - pad.r, y1: y(d.p), y2: y(d.p) }));
-          const t = s("text", { class: "ex-draw-val", x: W - pad.r + 8, y: y(d.p) + 4 }); t.textContent = f(d.p); svg.append(t);
         } else {
           svg.append(s("line", { class: "ex-draw", x1: xt(d.a.t), y1: y(d.a.p), x2: xt(d.b.t), y2: y(d.b.p), "clip-path": clip }));
           for (const p of [d.a, d.b]) svg.append(s("circle", { class: "ex-draw-pt", cx: xt(p.t), cy: y(p.p), r: 3, "clip-path": clip }));
@@ -5354,9 +6482,6 @@
         const v = (st.alerts || {})[side];
         if (!v || v < lo || v > hi || (st.ed && st.ed.from === side)) continue;
         svg.append(s("line", { class: "pc-alert", x1: pad.l, x2: W - pad.r, y1: y(v), y2: y(v) }));
-        let vy = y(v) + 4;                                      // aside from the plan's labels on the axis (2.62)
-        for (const M of marks) if (Math.abs(M.ly + 4 - vy) < 14) vy = M.ly + 4 + (y(v) >= M.ly ? 14 : -14);
-        const val = s("text", { class: "pc-val alert", x: W - pad.r + 8, y: vy }); val.textContent = f(v); svg.append(val);
         const tag = s("g", { class: "pc-alert-tag", role: "button", tabindex: 0 });
         const word = "🔔 התראה " + (side === "above" ? "מעל" : "מתחת") + " ✎";
         const th = phoneBig ? 26 : 19;
@@ -5364,11 +6489,10 @@
         const tt = s("text", { y: y(v) - (phoneBig ? 10 : 7), "text-anchor": "middle" }); tt.textContent = word; tag.append(tt);
         const tl = s("title"); tl.textContent = "לחץ או גרור כדי לשנות או למחוק את ההתראה"; tag.append(tl);
         svg.append(tag);
-        let tw = 0; try { tw = tt.getComputedTextLength(); } catch (e) { tw = 0; }
-        if (!(tw > 0)) tw = word.length * (phoneBig ? 8 : 6.6);               // not on screen yet: an estimate
+        const tw = wordOf(tt, word.length * (phoneBig ? 8 : 6.6));               // not on screen yet: an estimate
         const pw = phoneBig ? 22 : 14;
         box.setAttribute("width", tw + pw); tt.setAttribute("x", pad.l + 2 + (tw + pw) / 2);
-        const edit = (ev) => { ev.stopPropagation(); ev.preventDefault(); openEditor(v, side); };
+        const edit = (ev) => { if (st.fibEd || st.tool) return; ev.stopPropagation(); ev.preventDefault(); openEditor(v, side); };
         tag.addEventListener("click", edit);
         tag.addEventListener("keydown", (ev) => { if (ev.key === "Enter" || ev.key === " ") edit(ev); });
       }
@@ -5389,10 +6513,11 @@
       }
       if (big && st.yz) {
         const ab = s("g", { class: "pc-auto", role: "button", tabindex: 0 });
-        ab.append(s("rect", { x: W - pad.r + 3, y: pb - 26, width: pad.r - 6, height: 22, rx: 5 }));
-        const at = s("text", { x: W - pad.r / 2, y: pb - 11, "text-anchor": "middle" }); at.textContent = "⟲ אוטו"; ab.append(at);
+        const aw = Math.max(58, pad.r - 6);
+        ab.append(s("rect", { x: W - aw - 2, y: pb - 28, width: aw, height: 25, rx: 5 }));
+        const at = s("text", { x: W - 2 - aw / 2, y: pb - 11, "text-anchor": "middle" }); at.textContent = "⟲ אוטו"; ab.append(at);
         const tl = s("title"); tl.textContent = "החזר את ציר המחירים להתאמה אוטומטית"; ab.append(tl);
-        const reset = (ev) => { ev.stopPropagation(); ev.preventDefault(); st.yz = null; draw(); };
+        const reset = (ev) => { ev.stopPropagation(); ev.preventDefault(); autoY(); };
         ab.addEventListener("pointerdown", (ev) => { ev.stopPropagation(); });
         ab.addEventListener("click", reset);
         ab.addEventListener("keydown", (ev) => { if (ev.key === "Enter" || ev.key === " ") reset(ev); });
@@ -5401,7 +6526,10 @@
       st.preview = s("line", { class: "ex-draw preview", x1: -10, x2: -10, y1: -10, y2: -10 }); svg.append(st.preview);
       st.cross = s("line", { class: "pc-cross", x1: -10, x2: -10, y1: pad.t, y2: vb }); svg.append(st.cross);
       st.crossY = s("line", { class: "pc-cross", x1: pad.l, x2: W - pad.r, y1: -10, y2: -10 }); svg.append(st.crossY);
-      st.crossVal = s("text", { class: "ex-draw-val", x: W - pad.r + 8, y: -10 }); svg.append(st.crossVal);
+      st.crossBox = s("rect", { class: "pc-crossbox", x: W - pad.r + 4, y: -40, width: pad.r - 5, height: 16 * kk, rx: 3 }); svg.append(st.crossBox);
+      st.crossVal = s("text", { class: "pc-crosstext", x: W - pad.r + 4 + (pad.r - 5) / 2, y: -10, "text-anchor": "middle" }); svg.append(st.crossVal);
+      st.dateBox = s("rect", { class: "pc-crossbox", x: -200, y: vb + 4, width: 10, height: 17 * kk, rx: 3 }); svg.append(st.dateBox);
+      st.dateVal = s("text", { class: "pc-crosstext", x: -200, y: vb + 17, "text-anchor": "middle" }); svg.append(st.dateVal);
       if (big) {
         const rad = phoneBig ? 13 : 10;
         st.crossAdd = s("g", { class: "pc-addalert", role: "button", tabindex: 0, transform: "translate(-40,-40)" });
@@ -5418,31 +6546,95 @@
         if (!st.ed && st.crossP !== null && st.crossP >= lo && st.crossP <= hi) placeCross(st.crossP); else st.crossP = null;
       }
       st.x = x;
-      showInfo();
+      if (!dt || fresh) showFib();
+      fresh = false;
+      showInfo(dt);
+      return going;
     }
+    // the rows over the full screen of a phone: a candle's day, its four prices and its change; the averages at it
+    function fsRow(b, p, chg, cls) {
+      const cell = (w, v) => h("span", {}, h("span", { class: "muted", text: w + " " }), h("b", { class: "num", dir: "ltr", text: v }));
+      const when = st.frame === "hour" ? b.t.slice(8, 10) + "/" + b.t.slice(5, 7) + " " + b.t.slice(11, 16) : st.frame === "day" ? fmtDate(b.t, true) : st.frame === "week" ? "שבוע " + fmtDate(b.t, true) : exLabel(b, st.frame);
+      fsNums.replaceChildren(...[h("b", { text: when }), cell("פ", p[0]), cell("ג", p[1]), cell("נ", p[2]), cell("ס", p[3]), chg === null ? null : h("b", { class: "num " + cls, dir: "ltr", text: chg })].filter(Boolean));
+    }
+    const fsMaRow = (on, of) => fsMa.replaceChildren(...on.map((nn) => h("span", {}, maSwatch(nn), h("span", { class: "muted num", text: String(nn) }), h("b", { class: "num", dir: "ltr", text: of(nn) }))));
     // the numbers of the candle under the pointer (the last one when the pointer is away); no redraw
-    function showInfo() {
+    function showInfo(dt) {
       const n = st.n || 0;
       if (!n) return;
-      const k = st.hover >= 0 && st.hover < n ? st.hover : n - 1, b = st.bars[st.i0 + k], prev = st.i0 + k > 0 ? st.bars[st.i0 + k - 1] : null;
-      const cx = st.hover >= 0 && st.hover < n ? st.x(k) : -10;
+      const k = shownBar(), b = st.bars[st.i0 + k], prev = st.i0 + k > 0 ? st.bars[st.i0 + k - 1] : null;
+      const cx = st.hover >= 0 && st.hover < n ? Math.min(W - pad.r, Math.max(pad.l, st.x(k))) : -10;
       st.cross.setAttribute("x1", cx); st.cross.setAttribute("x2", cx);
-      const chg = prev ? (b.c / prev.c - 1) * 100 : null;
+      if (cx > 0) {                                            // the date under the crosshair
+        const word = st.frame === "hour" ? b.t.slice(8, 10) + "/" + b.t.slice(5, 7) + " " + b.t.slice(11, 16) : st.frame === "year" ? b.k : st.frame === "quarter" ? "Q" + b.k.slice(5) + " " + b.k.slice(0, 4) : st.frame === "month" ? b.k.slice(5) + "/" + b.k.slice(0, 4) : fmtDate(b.t);
+        const bw2 = word.length * 7 * (st.kk || 1) + 10, mx = Math.min(W - bw2 / 2 - 1, Math.max(bw2 / 2 + 1, cx));
+        st.dateBox.setAttribute("x", mx - bw2 / 2); st.dateBox.setAttribute("width", bw2); st.dateVal.setAttribute("x", mx); st.dateVal.textContent = word;
+      } else { st.dateBox.setAttribute("x", -200); st.dateVal.setAttribute("x", -200); }
+      const live = forming(b), q = live && st.want !== "hour" ? chartQuote() : null, day = String(b.t2).slice(0, 10);
+      const closeWord = !live ? "סגירה" : q && String(q.date).slice(0, 10) === day ? "עכשיו" : "אחרון";
+      st.was = trading();
+      // against the candle before it; when days are missing before today's candle, against the last session's close
+      const base = !prev ? null : q && q.prev_close && st.frame === "day" && sessionsAfter(prev.t2, b.t, mkId) > 1 ? q.prev_close : prev.c;
+      const chg = base ? (b.c / base - 1) * 100 : null, flat = chg !== null && Math.abs(chg) < 0.005;
+      // written again only when something in it is new; on the full screen of a phone the usual rows are hidden, and wait for the rest
+      const key = [st.frame, st.want, st.i0 + k, st.bars.length, b.t, b.t2, b.o, b.h, b.l, b.c, b.v, live, closeWord, chg].join("|"), onFs = st.fs && phoneBig;
       const cell = (label, value, cls) => h("span", { class: "ex-cell" }, h("span", { class: "muted", text: label + " " }), h("b", { class: "num " + (cls || ""), text: value }));
-      info.replaceChildren(...[h("b", { text: exLabel(b, st.frame) }),
-        cell("פתיחה", f(b.o)), cell("גבוה", f(b.h)), cell("נמוך", f(b.l)), cell("סגירה", f(b.c)),
-        chg === null ? null : cell("שינוי", fmtSigned(chg), chg < 0 ? "neg" : "up"),
-        cell("טווח", fmtNum((b.h / b.l - 1) * 100, 1) + "%"), cell("נפח", fmtBig(b.v)),
-        ...[5, 20, 50, 200].filter((nn) => st.ma[nn]).map((nn) => { const v = ma(nn, st.i0 + k); return v === null ? null : h("span", { class: "ex-cell" }, maSwatch(nn), h("span", { class: "muted", text: "ממוצע " + nn + " " }), h("b", { class: "num", text: f(v) })); }),
-        b.n > 1 ? cell("ימי מסחר", String(b.n)) : null].filter(Boolean));
+      const unit = st.want === "day" ? "" : st.want === "hour" ? " שעות" : st.want === "week" ? " שבועות" : st.want === "month" ? " חודשים" : " שנים";
+      const step = (d, sign, word) => h("button", { type: "button", class: "ex-step", "aria-label": word, title: word, disabled: st.i0 + k + d < 0 || st.i0 + k + d >= st.bars.length, text: sign, onclick: () => stepTo(d) });
+      if (key !== st.infoKey && !(dt && onFs)) { st.infoKey = key; info.replaceChildren(...[
+        h("div", { class: "ex-when" }, big ? h("span", { class: "ex-steps" }, step(-1, "‹", "הנר הקודם"), step(1, "›", "הנר הבא")) : null,
+          h("b", { text: exLabel(b, st.frame) }), live ? h("span", { class: "chip wait", text: "עוד נסחר" }) : null),
+        h("div", { class: "ex-nums" },
+          cell("פתיחה", f(b.o)), cell("גבוה", f(b.h)), cell("נמוך", f(b.l)), cell(closeWord, f(b.c)),
+          chg === null ? cell("שינוי", "–") : cell("שינוי", flat ? "0.00%" : fmtSigned(chg, 2), flat ? "" : chg < 0 ? "neg" : "up"),
+          cell("טווח", fmtNum((b.h / b.l - 1) * 100, 2) + "%"), cell("נפח", shortVol(b.v)), st.frame !== "day" && st.frame !== "hour" ? cell("ימי מסחר", String(b.n)) : null)].filter(Boolean)); }
+      const before = st.dayRef, nowKey = [st.nowV, before].join("|"), maOn = [5].concat(MA_DAYS).filter((nn) => st.ma[nn]), fsKey = [key, nowKey, maOn].join("|");
+      if (onFs && !dt) fitFs(b, maOn);
+      if (onFs && (!dt || fsKey !== st.fsKey)) {
+        fsRow(b, [b.o, b.h, b.l, b.c].map(f), chg === null ? null : flat ? "0.00%" : fmtSigned(chg, 2), flat ? "" : chg < 0 ? "neg" : "up");
+        const day = before ? (st.nowV / before - 1) * 100 : null;
+        if (nowKey !== st.nowKey) fsPrice.replaceChildren(...[h("b", { class: "num", dir: "ltr", text: f(st.nowV) }), day === null ? null : h("b", { class: "num small " + (Math.abs(day) < 0.005 ? "" : day < 0 ? "neg" : "up"), dir: "ltr", text: fmtSigned(day, 2) })].filter(Boolean));
+        fsMaRow(maOn, (nn) => { const v = ma(nn, st.i0 + k); return v === null ? "–" : f(v); });
+        st.nowKey = nowKey;
+      }
+      const other = fsKey !== st.fsKey;
+      st.fsKey = fsKey;
+      if (dt && !other) return;
+      // each average at that candle; an arrow when its line is off the chart, over it or under it
+      const span = st.want === "day" ? "ימים" : unit.trim();
+      if (maChips.cap && maChips.cap.textContent !== "ממוצע" + span) maChips.cap.replaceChildren(h("span", { text: "ממוצע" }), h("span", { text: span }));
+      let long = 0;
+      for (const nn of [5].concat(MA_DAYS)) {
+        const el = maChips[nn];
+        if (!el) continue;
+        const v = ma(nn, st.i0 + k), off = v === null || !st.geo ? "" : v > st.geo.hi ? "↑" : v < st.geo.lo ? "↓" : "";
+        el.textContent = v === null ? "–" : off + f(v);
+        el.title = v === null ? "אין מספיק נרות לממוצע הזה" : off ? "הקו " + (off === "↑" ? "מעל " : "מתחת ל") + "טווח המחירים שמוצג" : "";
+        long = Math.max(long, el.textContent.length);
+      }
+      if (long > (st.maLong || 0)) fitMa();                               // a longer price: does it still fit in its box
+    }
+    const shortVol = (v) => { const a = Math.abs(v || 0); return a >= 1e9 ? fmtNum(v / 1e9, 2) + "B" : a >= 1e6 ? fmtNum(v / 1e6, 2) + "M" : a >= 1e4 ? fmtNum(v / 1e3, 0) + "K" : fmtNum(v || 0, 0); };
+    // one candle back or forward (a finger covers several): the chart follows when the candle is off the screen
+    function stepTo(d) {
+      const at = st.i0 + shownBar() + d, x0 = at - st.v0, off = x0 < -1e-6 ? x0 : x0 + 1 > st.vn + 1e-6 ? x0 + 1 - st.vn : 0;
+      if (at < 0 || at >= st.bars.length) return;
+      if (off) { hold(); win(st.v0 + off, st.vn); }
+      st.hover = at - st.i0;
+      if (off) { st.n = st.i1 - st.i0; soft(); }
+      if (!st.ed) placeCross(st.bars[at].c);
+      showInfo();
+      const again = info.querySelectorAll(".ex-step")[d < 0 ? 0 : 1];
+      if (again) again.focus({ preventScroll: true });
     }
     // pointer -> chart: the bar under it, and the price; while drawing, the price snaps to the bar's open, high,
     // low or close when it is within 8 pixels of one, so a line can start exactly on a candle
-    const toXY = (ev) => { const rc = svg.getBoundingClientRect(); return { px: (ev.clientX - rc.left) * W / rc.width, py: (ev.clientY - rc.top) * H / rc.height }; };
-    function pointAt(ev) {
-      const { px, py } = toXY(ev), G = st.geo;
+    // 2.123: sideways, turned by the program: the chart's right is the screen's bottom, its bottom the screen's left
+    const toXY = (ev) => { const rc = svg.getBoundingClientRect(); return st.turn ? { px: (ev.clientY - rc.top) * W / rc.height, py: (rc.right - ev.clientX) * H / rc.width } : { px: (ev.clientX - rc.left) * W / rc.width, py: (ev.clientY - rc.top) * H / rc.height }; };
+    function pointAt(ev, off) {                                  // off: how far from the thing it holds the finger is
+      const G = st.geo, q = toXY(ev), px = q.px - (off ? off.dx : 0), py = q.py - (off ? off.dy : 0);
       if (!G || !st.n) return null;
-      const k = Math.max(0, Math.min(st.n - 1, Math.floor((px - pad.l) / G.slot))), b = st.bars[st.i0 + k];
+      const k = Math.max(0, Math.min(st.n - 1, Math.floor((px - pad.l) / G.slot + st.v0) - st.i0)), b = st.bars[st.i0 + k];
       let p = G.price(Math.min(pb, Math.max(pad.t, py)));
       let best = 8;
       for (const v of [b.o, b.h, b.l, b.c]) { const dpx = Math.abs(G.y(v) - py); if (dpx < best) { best = dpx; p = v; } }
@@ -5473,10 +6665,10 @@
       }
       setDraft(p, snap, false);
     }
-    // a point of the base's Fibonacci under the pointer (a finger gets a wider circle)
+    // a point of the ruler under the pointer (a finger gets a wider circle)
     function fibNear(q) {
       if (!big || !st.fibGeo || st.tool) return null;
-      const reach = phoneBig ? 22 : 10;
+      const reach = phoneBig ? (st.fibEd ? 32 : 22) : 10;
       let best = null, gap = reach;
       for (const k of ["a", "b"]) { const [fx, fy] = st.fibGeo[k], dd = Math.hypot(fx - q.px, fy - q.py); if (dd <= gap) { gap = dd; best = k; } }
       return best;
@@ -5498,10 +6690,12 @@
         if (ev.pointerType === "touch" && !ev.isPrimary) return;
         const q = toXY(ev);
         if (lp) { clearTimeout(lp.timer); lp = null; }                       // a second finger: a pinch, not a press
-        const fk = !st.ed ? fibNear(q) : null;
-        if (fk) {                                                            // 2.68: a point of the base's Fibonacci
+        // 2.122: a finger that starts to move the chart on one of the points must not move the point: it takes a tap first
+        const fk = !st.ed && !st.pick && (ev.pointerType === "mouse" || st.fibSel) ? fibNear(q) : null;
+        if (fk) {                                                            // 2.68: a point of the ruler
           ev.preventDefault();
-          fibDrag = { id: ev.pointerId, which: fk };
+          fibDrag = { id: ev.pointerId, which: fk, dx: q.px - st.fibGeo[fk][0], dy: q.py - st.fibGeo[fk][1], x0: q.px, y0: q.py, moved: false };
+          hold();
           try { svg.setPointerCapture(ev.pointerId); } catch (e) { /* fine */ }
           draw();
           return;
@@ -5513,14 +6707,14 @@
           try { svg.setPointerCapture(ev.pointerId); } catch (e) { /* fine */ }
           return;
         }
-        const grab = q.py <= pb ? alertNear(q.py) : null;
+        const grab = q.py <= pb && !st.fibEd ? alertNear(q.py) : null;
         if (grab) {
           ev.preventDefault();
           edDrag = { id: ev.pointerId, py0: q.py, px0: q.px, price0: grab.v, fine: false, moved: false, grab: grab };
           try { svg.setPointerCapture(ev.pointerId); } catch (e) { /* fine */ }
           return;
         }
-        if (ev.pointerType === "touch" && ev.isPrimary && q.py <= pb) {
+        if (ev.pointerType === "touch" && ev.isPrimary && q.py <= pb && !st.fibEd) {
           lp = { id: ev.pointerId, px: q.px, py: q.py, timer: setTimeout(() => {
             if (!lp) return;
             const at = tapPrice(lp.py);
@@ -5535,13 +6729,15 @@
         const q = toXY(ev);
         if (fibDrag && fibDrag.id === ev.pointerId) {
           ev.preventDefault();
-          const at = pointAt(ev);
-          if (at) { st.fibPts[fibDrag.which] = { t: at.t, p: Math.round(at.p * 10000) / 10000 }; draw(); }
+          if (!fibDrag.moved && Math.hypot(q.px - fibDrag.x0, q.py - fibDrag.y0) < 4) return;
+          fibDrag.moved = true;
+          const at = pointAt(ev, fibDrag);
+          if (at) { st.fibPts[fibDrag.which] = fibSpot(st.bars[st.i0 + at.k], at.p); st.fibMine = true; soft(true); }
           return;
         }
         if (lp && lp.id === ev.pointerId && Math.hypot(q.px - lp.px, q.py - lp.py) > 9) { clearTimeout(lp.timer); lp = null; }
         if (!edDrag || edDrag.id !== ev.pointerId) {
-          if (!st.ed && ev.pointerType === "mouse") svg.style.cursor = fibNear(q) ? "move" : q.py <= pb && alertNear(q.py) ? "ns-resize" : "";
+          if (!st.ed && ev.pointerType === "mouse") svg.style.cursor = fibNear(q) && !st.pick ? "move" : q.py <= pb && !st.fibEd && alertNear(q.py) ? "ns-resize" : "";
           return;
         }
         ev.preventDefault();
@@ -5555,8 +6751,11 @@
       });
       const endPointer = (ev) => {
         if (fibDrag && fibDrag.id === ev.pointerId) {
+          const d = fibDrag, q = toXY(ev), went = d.moved || Math.hypot(q.px - d.x0, q.py - d.y0) >= 4;
+          const at = went && ev.type === "pointerup" ? pointAt(ev, d) : null;              // where the finger left, also when it was quick
+          if (at) st.fibPts[d.which] = fibSpot(st.bars[st.i0 + at.k], at.p);
           fibDrag = null; quietClickUntil = Date.now() + 450;
-          saveFibPts(r.symbol, baseFib, st.fibPts); draw();
+          if (went) fibKeep(); else draw();                                                  // a press that moved nothing is not a measure of his
           return;
         }
         if (lp && lp.id === ev.pointerId) { clearTimeout(lp.timer); lp = null; }
@@ -5573,36 +6772,52 @@
     // 2.63, user: "zoom also on the price, as in TradingView - down to agorot; by spreading and pinching with the
     // fingers only on the price's numbers on the right". The smallest range keeps a label per cent (agora), the
     // largest a few times the automatic one. Two taps on the numbers, or "⟲ אוטו", bring the automatic range back.
+    // the range by hand stays on the candles: never under zero, and part of the candles is always on the screen
+    function holdY(z) {
+      const span = z.hi - z.lo, vis = Math.max(st.visHi - st.visLo, span * 0.02), keep = Math.min(span, vis) * 0.3;
+      let lo = Math.min(Math.max(z.lo, st.visLo + keep - span), st.visHi - keep);
+      if (lo < 0 && st.visLo > 0) lo = 0;
+      return { lo: lo, hi: lo + span };
+    }
     const onAxis = (q) => q.px >= W - pad.r - 2 && q.py <= pb + 4;
     function setPriceRange(pc, span, cy) {
       const mid = Math.abs(pc) || 1, dec = r.market === "TA" ? (mid >= 100 ? 0 : 1) : 2;
       const minSpan = Math.pow(10, -dec) * Math.max(6, Math.round((pb - pad.t) / (phoneBig ? 22 : 26)));
       const autoSpan = (st.autoHi - st.autoLo) || mid * 0.1;
-      span = Math.min(Math.max(span, minSpan), Math.max(autoSpan * 8, mid * 0.5));
+      span = Math.min(Math.max(span, minSpan), autoSpan * 3);          // 2.121: three times the automatic range at most (it was 8: the candles became a flat strip)
       const frac = Math.min(1, Math.max(0, (cy - pad.t) / (pb - pad.t)));
       const lo = pc - (1 - frac) * span;
       st.yz = { lo: lo, hi: lo + span };
-      draw();
+      if (st.busy) soft(); else draw();
     }
+    const autoY = () => { st.yz = st.held = null; soft(); };     // back to the automatic range
     let lastAxisTap = 0;
-    svg.addEventListener("dblclick", (ev) => { if (big && st.yz && onAxis(toXY(ev))) { ev.preventDefault(); st.yz = null; draw(); } });
-    let dragFrom = null;
+    svg.addEventListener("dblclick", (ev) => { if (big && st.yz && onAxis(toXY(ev))) { ev.preventDefault(); autoY(); } });
+    let dragFrom = null, fingerAt = 0;
+    // the chart follows the pointer (from: where it was pressed, and the price's range then if it was set by hand)
+    function moveTo(q0, from, free) {
+      // 2.64, user: "at some point the chart no longer moves up and down, only sideways, until I zoom the price":
+      // in the automatic range a finger moved only in time. Now a clearly vertical drag frees the price (as in
+      // TradingView) from the range on screen, and "⟲ אוטו" brings the automatic range back.
+      // 2.124: vertical against the farthest it went sideways: a finger that goes there and back drifts up or down on its way
+      from.far = Math.max(from.far || 0, Math.abs(q0.px - from.x));
+      if (!from.yz && Math.abs(q0.py - from.y) > free && Math.abs(q0.py - from.y) > 1.6 * from.far) { from.yz = { lo: st.geo.lo, hi: st.geo.hi }; from.y = q0.py; }
+      st.grab.px = q0.px;
+      if (from.yz) {                                           // the price set by hand: the drag moves it up and down too
+        const dp = (q0.py - from.y) * (from.yz.hi - from.yz.lo) / (pb - pad.t);
+        st.yz = { lo: from.yz.lo + dp, hi: from.yz.hi + dp };
+      }
+      soft();
+    }
+    // 2.122: after a tap the phone also sends a mouse's move to the same place. It drew the cross and its "+" under the
+    // finger, and the tap that followed fell on the "+": on the last candles a tap opened an alert instead of the candle
+    svg.addEventListener("pointerdown", (ev) => { fingerAt = ev.pointerType === "touch" ? Date.now() : 0; }, true);
     svg.addEventListener("mousemove", (ev) => {
-      if (fibDrag) return;
+      if (fibDrag || Date.now() - fingerAt < 1500) return;
       if (dragFrom && !st.tool) {
         const q0 = toXY(ev);
-        if (!dragFrom.yz && st.geo && Math.abs(q0.py - dragFrom.y) > 14 && Math.abs(q0.py - dragFrom.y) > Math.abs(q0.px - dragFrom.x)) {
-          dragFrom.yz = { lo: st.geo.lo, hi: st.geo.hi }; dragFrom.y = q0.py;      // a vertical drag frees the price (2.64)
-        }
-        const shift = Math.round((dragFrom.x - q0.px) / st.geo.slot), span = st.i1 - st.i0, N = st.bars.length;
-        const i0 = Math.min(Math.max(0, dragFrom.i0 + shift), N - span);
-        let moved = false;
-        if (i0 !== st.i0) { st.i0 = i0; st.i1 = i0 + span; moved = true; }
-        if (dragFrom.yz) {                                     // the price zoomed: the drag moves it up and down too
-          const dp = (q0.py - dragFrom.y) * (dragFrom.yz.hi - dragFrom.yz.lo) / (pb - pad.t);
-          st.yz = { lo: dragFrom.yz.lo + dp, hi: dragFrom.yz.hi + dp }; moved = true;
-        }
-        if (moved) draw();
+        if (!st.grab) { if (!st.geo || Math.hypot(q0.px - dragFrom.x, q0.py - dragFrom.y) < 3) return; grabAt(dragFrom.x); }
+        moveTo(q0, dragFrom, 24);
         return;
       }
       const q = pointAt(ev);
@@ -5616,27 +6831,33 @@
         st.preview.setAttribute("x2", st.x(q.k)); st.preview.setAttribute("y2", st.geo.y(q.p));
       }
     });
-    svg.addEventListener("mouseleave", () => { st.hover = -1; dragFrom = null; if (st.crossY) placeCross(null); showInfo(); });
-    svg.addEventListener("mousedown", (ev) => { if (!st.tool && !st.ed && !edDrag && !fibDrag) { const q0 = toXY(ev); dragFrom = { x: q0.px, y: q0.py, i0: st.i0, yz: st.yz ? Object.assign({}, st.yz) : null }; ev.preventDefault(); } });
-    svg.addEventListener("mouseup", () => { dragFrom = null; });
+    // a mouse that left the chart; a finger that was lifted is not one (2.121: the tapped candle's numbers vanished at once)
+    svg.addEventListener("pointerleave", (ev) => { if (ev.pointerType !== "mouse") return; st.hover = -1; dragFrom = null; letGo(); if (st.crossY) placeCross(null); showInfo(); });
+    svg.addEventListener("mousedown", (ev) => { if (!st.tool && !st.ed && !edDrag && !fibDrag) { const q0 = toXY(ev); dragFrom = { x: q0.px, y: q0.py, yz: st.yz ? Object.assign({}, st.yz) : null }; ev.preventDefault(); } });
+    svg.addEventListener("mouseup", () => { dragFrom = null; if (st.grab) quietClickUntil = Date.now() + 300; letGo(); });      // the click that ends a drag marks nothing
     let touch = null, tapMoved = false;
+    const topBars = () => (EX_CHAIN[st.want].indexOf(st.frame) < EX_CHAIN[st.want].length - 1 ? Infinity : maxBars());
+    const offRange = () => rangeBox.querySelectorAll("button.on").forEach((x) => x.classList.remove("on"));      // zoomed by hand: no range button is right
     if (big) {
-      const dist = (a, b) => Math.hypot(a.clientX - b.clientX, a.clientY - b.clientY);
+      const dist = (a, b) => Math.hypot(a.clientX - b.clientX, a.clientY - b.clientY), midOf = (t) => toXY({ clientX: (t[0].clientX + t[1].clientX) / 2, clientY: (t[0].clientY + t[1].clientY) / 2 }).px;
+      // two fingers hold the point of the chart that is between them
+      const pinchFrom = (t) => ({ pinch: dist(t[0], t[1]), span: st.vn, at: st.v0 + (midOf(t) - pad.l) / st.geo.slot });
       svg.addEventListener("touchstart", (ev) => {
         if (st.tool || !st.n) { touch = null; return; }
         const t = ev.touches;
+        st.busy = true;                                        // the live price waits for the finger to leave
         if (t.length >= 2) {                                   // two fingers: on the price's numbers the price, elsewhere the time
-          tapMoved = true;
+          tapMoved = true; letGo();
           const a = toXY(t[0]), b2 = toXY(t[1]);
           touch = onAxis({ px: (a.px + b2.px) / 2, py: (a.py + b2.py) / 2 }) && st.geo
             ? { vz: Math.max(14, Math.abs(a.py - b2.py)), lo: st.geo.lo, hi: st.geo.hi, pc: st.geo.price((a.py + b2.py) / 2) }
-            : { pinch: dist(t[0], t[1]), span: st.i1 - st.i0, i0: st.i0, cx: (t[0].clientX + t[1].clientX) / 2 };
+            : pinchFrom(t);
           return;
         }
         if (st.ed || edDrag || fibDrag) { touch = null; return; }
         tapMoved = false;
         const q0 = toXY(t[0]);
-        touch = { x: q0.px, y: q0.py, i0: st.i0, sx: t[0].clientX, sy: t[0].clientY, yz: st.yz ? Object.assign({}, st.yz) : null };
+        touch = { x: q0.px, y: q0.py, yz: st.yz ? Object.assign({}, st.yz) : null };
       }, { passive: true });
       svg.addEventListener("touchmove", (ev) => {
         if (!touch || st.tool) { if (st.ed || edDrag || fibDrag) ev.preventDefault(); return; }
@@ -5648,47 +6869,42 @@
           setPriceRange(touch.pc, (touch.hi - touch.lo) * touch.vz / Math.max(14, Math.abs(a.py - b2.py)), (a.py + b2.py) / 2);
         } else if (touch.pinch && t.length >= 2) {
           tapMoved = true;
-          const want = Math.min(N, Math.max(10, Math.round(touch.span * touch.pinch / Math.max(1, dist(t[0], t[1])))));
-          const at = touch.i0 + Math.max(0, Math.min(touch.span - 1, Math.floor((toXY({ clientX: touch.cx, clientY: 0 }).px - pad.l) / st.geo.slot)));
-          const frac = (at - touch.i0) / Math.max(1, touch.span);
-          const i0 = Math.max(0, Math.min(Math.round(at - frac * want), N - want));
-          if (i0 !== st.i0 || want !== st.i1 - st.i0) { st.i0 = i0; st.i1 = i0 + want; draw(); }
+          const want = Math.min(N, Math.max(10, Math.min(topBars(), touch.span * touch.pinch / Math.max(1, dist(t[0], t[1])))));
+          st.hover = -1; st.held = null; offRange();
+          win(touch.at - (midOf(t) - pad.l) * want / (W - pad.l - pad.r), want);
+          if (refit()) { draw(); touch = pinchFrom(t); } else soft();              // another frame: go on from here
         } else if (!touch.pinch && !touch.vz && t.length === 1) {
-          if (Math.abs(t[0].clientX - touch.sx) > 6 || Math.abs(t[0].clientY - touch.sy) > 6) tapMoved = true;
           const q0 = toXY(t[0]);
-          // 2.64, user: "at some point the chart no longer moves up and down, only sideways, until I zoom the price":
-          // in the automatic range a finger moved only in time. Now a clearly vertical drag frees the price (as in
-          // TradingView) from the range on screen, and "⟲ אוטו" brings the automatic range back.
-          if (!touch.yz && st.geo && Math.abs(q0.py - touch.y) > 14 && Math.abs(q0.py - touch.y) > Math.abs(q0.px - touch.x)) {
-            touch.yz = { lo: st.geo.lo, hi: st.geo.hi }; touch.y = q0.py;
+          if (!st.grab) {                                      // a finger that rests on the chart always moves a little: up to 6 points it is a tap
+            if (!st.geo || Math.hypot(q0.px - touch.x, q0.py - touch.y) <= 6) return;
+            tapMoved = true; st.hover = -1; st.crossP = null;                       // the tapped candle moves away
+            if (lp) { clearTimeout(lp.timer); lp = null; }                        // it moves the chart: not a long press
+            grabAt(touch.x + Math.max(-6, Math.min(6, q0.px - touch.x)));             // and it goes on from there, without those 6 points
+            touch.y += Math.max(-6, Math.min(6, q0.py - touch.y));
           }
-          const shift = Math.round((touch.x - q0.px) / st.geo.slot), span = st.i1 - st.i0;
-          const i0 = Math.min(Math.max(0, touch.i0 + shift), N - span);
-          let moved = false;
-          if (i0 !== st.i0) { st.i0 = i0; st.i1 = i0 + span; moved = true; }
-          if (touch.yz) {                                      // the price zoomed: one finger moves it up and down too
-            const dp = (q0.py - touch.y) * (touch.yz.hi - touch.yz.lo) / (pb - pad.t);
-            st.yz = { lo: touch.yz.lo + dp, hi: touch.yz.hi + dp }; moved = true;
-          }
-          if (moved) draw();
+          moveTo(q0, touch, 26);
         }
       }, { passive: false });
       svg.addEventListener("touchend", (ev) => {
-        if (!ev.touches.length) { touch = null; if (sheet && sheet.classList.contains("dragging") && !edDrag) sheet.classList.remove("dragging"); }
+        if (!ev.touches.length) { touch = null; st.busy = false; if (st.yz) st.yz = holdY(st.yz); letGo(); if (sheet && sheet.classList.contains("dragging") && !edDrag) sheet.classList.remove("dragging"); }
         else if (touch && (touch.vz || touch.pinch)) touch = null;   // one finger left after a pinch: no pan from there
       });
+      svg.addEventListener("touchcancel", () => { touch = null; st.busy = false; letGo(); });
     }
     svg.addEventListener("click", (ev) => {
+      if (Date.now() < quietClickUntil) return;                // the end of a drag
       if (!st.tool && !big) { openExplorer(r); return; }       // the small chart: a tap opens it on the whole screen
-      if (st.ed || Date.now() < quietClickUntil) return;       // the alert editor has its own pointer
+      if (st.ed) return;                                       // the alert editor has its own pointer
       if (!st.tool) {                                           // full screen: a tap shows that candle's numbers
         if (tapMoved) { tapMoved = false; return; }
+        if (st.pick) { pickPoint(ev); return; }
         if (big && onAxis(toXY(ev))) {
-          if (st.yz && Date.now() - lastAxisTap < 400) { lastAxisTap = 0; st.yz = null; draw(); return; }
+          if (st.yz && Date.now() - lastAxisTap < 400) { lastAxisTap = 0; autoY(); return; }
           lastAxisTap = Date.now();
         }
-        const q = pointAt(ev);
-        if (q) { st.hover = q.k; showInfo(); placeCross(q.p); }
+        const q = pointAt(ev), sel = !!st.fibEd || touchy && big && !!fibNear(toXY(ev));
+        if (sel !== st.fibSel) { st.fibSel = sel; draw(); }                 // the ruler's points open to the finger, or close
+        if (q) { st.hover = q.k; showInfo(); placeCross(sel ? null : q.p); }       // the "+" of an alert would stand on the point
         return;
       }
       const q = pointAt(ev);
@@ -5705,92 +6921,360 @@
       ev.preventDefault();
       const qw = toXY(ev);
       if (big && st.geo && onAxis(qw)) { setPriceRange(st.geo.price(qw.py), (st.geo.hi - st.geo.lo) * (ev.deltaY > 0 ? 1.15 : 1 / 1.15), qw.py); return; }
-      const N = st.bars.length, span = st.i1 - st.i0;
-      const want = Math.min(N, Math.max(10, Math.round(span * (ev.deltaY > 0 ? 1.2 : 1 / 1.2))));
-      const at = st.i0 + Math.max(0, Math.min(span - 1, Math.floor((toXY(ev).px - pad.l) / st.geo.slot)));
-      const frac = (at - st.i0) / Math.max(1, span);
-      let i0 = Math.round(at - frac * want);
-      i0 = Math.max(0, Math.min(i0, N - want));
-      st.i0 = i0; st.i1 = i0 + want; draw();
+      // what is under the pointer stays under it
+      const want = Math.min(st.bars.length, Math.max(10, Math.min(topBars(), st.vn * (ev.deltaY > 0 ? 1.2 : 1 / 1.2)))), px = Math.min(W - pad.r, Math.max(pad.l, qw.px)) - pad.l;
+      st.hover = -1; st.held = null; offRange();
+      win(st.v0 + px / st.geo.slot - px * want / (W - pad.l - pad.r), want);
+      if (refit()) draw(); else soft();
     }, { passive: false });
-    const tools = h("div", { class: "ex-tools" },
-      seg(EX_FRAMES, st.frame, (v) => load(v)),
-      seg([["candles", "נרות"], ["line", "קו"]], st.mode, (v) => { st.mode = v; setChartMode(v); draw(); }),
-      rangeBox, maBox);
-    const drawTools = h("div", { class: "ex-tools" }, big && !sideways ? alertBtn : null, h("span", { class: "small muted", text: "ציור: " }), toolBtns, undoBtn, clearBtn,
-      big ? null : h("button", { class: "btn sm", type: "button", text: "⤢ מסך מלא", onclick: () => openExplorer(r) }));
-    load("day");
-    if (big) loadAlerts();
+    const frameSeg = seg(EX_FRAMES, st.want, (v) => load(v)), modeSeg = seg([["candles", "נרות"], ["line", "קו"]], st.mode, (v) => { st.mode = v; setChartMode(v); draw(); });
+    frameSeg.classList.add("wide");
     if (!big) svg.classList.add("tap-full");
+    if (big) loadAlerts();
+    // measured when it stands on the screen, and again when its width changes (the phone turned, the window resized)
+    const settle = () => { if (!svg.isConnected) return; st.shown = true; fitSize(); };
+    if (window.ResizeObserver) new ResizeObserver(settle).observe(place);
+    requestAnimationFrame(settle);
     if (opts.compact && !big) {
-      return h("div", { class: "chartbox ex-box ex-compact" }, h("div", { class: "ex-chart" }, svg),
-        h("div", { class: "muted small", text: "לחץ על הגרף: מסך מלא, עם טווחים, ממוצעים וכלי ציור." }), msg);
+      load(home);
+      maKey = h("div", { class: "ma-key muted small" }); maKeySay();
+      return h("div", { class: "chartbox ex-box ex-compact" }, place, maKey,
+        h("div", { class: "ex-openrow" }, h("button", { type: "button", class: "btn sm", "data-help": "chart-full", text: "⤢ מסך מלא", onclick: (ev) => { ev.stopPropagation(); openExplorer(r, true); } }),
+          h("span", { class: "muted small", text: (home === "week" ? "גרף שבועי · " : weeklyScan() ? "גרף יומי · " : "") + "נגיעה בגרף: כל הכלים" })), msg);
     }
-    let optionBox = [tools, drawTools];
-    if (sideways) {
-      const fold = h("div", { hidden: true }, tools, drawTools);
-      const toggle = h("button", { class: "btn sm", type: "button", text: "⚙ אפשרויות הגרף", onclick: () => { fold.hidden = !fold.hidden; toggle.textContent = fold.hidden ? "⚙ אפשרויות הגרף" : "⚙ הסתר אפשרויות"; } });
-      optionBox = [h("div", { class: "ex-tools" }, toggle, alertBtn), fold];
+    buildMa();
+    const drawTools = h("div", { class: "ex-tools" }, toolBtns, undoBtn, clearBtn);
+    // ---- the full screen (2.123)
+    const lent = [];                                             // controls that moved to the sheet, and the way back of each
+    function lend(node, to) {
+      const mark = document.createComment(""), hid = node.hidden;
+      node.replaceWith(mark); node.hidden = false; to.append(node);
+      lent.push(() => { node.hidden = hid; mark.replaceWith(node); });
     }
-    const boxEl = h("div", { class: "chartbox ex-box" + (phoneBig ? " ex-phone" : "") }, ...optionBox, info, h("div", { class: "ex-chart" }, svg),
-      h("div", { class: "muted small", text: big && window.innerWidth <= 900
-        ? "התראת מחיר: \"🔔 הוסף התראה\", או לחיצה ארוכה על הגרף בגובה המחיר. גוררים את הקו מכל מקום בגרף (על ציר המחירים מימין: תזוזה עדינה), ושומרים בפס שלמטה (פותחים אותו למעלה ל-−/+ והקלדה). לשינוי או מחיקה: גע בקו ההתראה או גרור אותו. זום על המחיר: שתי אצבעות על המספרים מימין; נגיעה כפולה שם או \"⟲ אוטו\" מחזירה. אצבע אחת: הזזה לכל הכיוונים. שתי אצבעות: זום. נגיעה בנר: כל הנתונים שלו. לציור: בחר כלי ולחץ על הגרף (קו מגמה: שתי לחיצות). אפשר לסובב את הטלפון לרוחב לגרף רחב יותר."
-        : big ? "התראת מחיר: \"🔔 הוסף התראה\", או הצבע על המחיר ולחץ על ה-⊕ שליד הקו; אחר כך גוררים את הקו או מקלידים מחיר. לשינוי או מחיקה: לחץ על קו ההתראה או גרור אותו. גלגלת על המספרים מימין: זום על המחיר (לחיצה כפולה שם או \"⟲ אוטו\" מחזירה). גלגלת: זום. גרירה: הזזה. הצבע על נר כדי לראות את כל הנתונים שלו. לציור: בחר כלי ולחץ על הגרף (קו מגמה: שתי לחיצות). ליד נר, הקו נצמד לפתיחה, לגבוה, לנמוך או לסגירה שלו. הקווים נשמרים לכל מניה ומופיעים בכל טווח זמן."
-        : "לחץ על הגרף כדי לפתוח אותו על כל המסך, עם כל האפשרויות." }),
-      check, msg);
+    function openTool(name) {
+      if (st.fibEd) { st.fibEd = null; st.fibSel = false; stopPick(); }
+      if (st.tool) setTool(st.tool);                             // the drawing tool is put down with its controls
+      while (lent.length) lent.pop()();
+      fsSheet.replaceChildren(); fsSheet.hidden = !name; fsSheet.classList.toggle("fe", name === "fib"); fsSheet.parentElement.parentElement.classList.toggle("fe-open", name === "fib");
+      st.sheet = name || null;
+      if (name === "time") { const at = h("div", { class: "ex-tools ex-top" }); fsSheet.append(at); lend(frameSeg, at); lend(rangeBox, at); const hid = autoNote.hidden; lend(autoNote, fsSheet); autoNote.hidden = hid; }
+      if (name === "ma") { const at = h("div", { class: "ex-tools ex-top" }); lend(maBar, fsSheet); fsSheet.append(at); lend(modeSeg, at); lend(ma5, at); }
+      if (name === "draw") lend(drawTools, fsSheet);
+      if (name === "fib") fsSheet.append(fibEditor());
+      fsTools.querySelectorAll("button").forEach((b) => { const on = b.getAttribute("data-k") === name; b.classList.toggle("on", on); b.setAttribute("aria-pressed", on ? "true" : "false"); });
+      fitSize(); draw();
+    }
+    // wide: the tools and the sheet stand beside the chart. The program turns the chart itself (many phones are locked upright);
+    // when the phone was turned too, there is nothing left to turn
+    function fsShape() {
+      const ov = svg.closest(".ex-overlay"), flat = window.innerWidth > window.innerHeight;
+      if (!ov) return;
+      if (flat) st.turn = false;
+      ov.classList.toggle("turn", st.fs && st.turn);
+      ov.classList.toggle("wide", st.fs && (!phoneBig || flat || st.turn));
+      turnBtn.hidden = flat; turnBtn.textContent = st.turn ? "⟲ לאורך" : "⟳ לרוחב";
+    }
+    function setTurn(on) { st.turn = !!on; fsShape(); fitSize(); draw(); }
+    // each line in one row. 2.124: measured only when the chart rests, and for the longest numbers there are around - the letters
+    // grew and shrank, and a second line came and went under the finger, with every candle that passed
+    const fitFs = (b, maOn) => {
+      const ov = svg.closest(".ex-overlay"), flat = ov && ov.classList.contains("wide");
+      if (!ov || fibDrag || !st.n) return;
+      let p = "", c = 0;
+      for (let i = Math.max(0, Math.floor(st.v0 - st.vn)), z = Math.min(st.bars.length, Math.ceil(st.v0 + 2 * st.vn)); i < z; i++) {
+        const q = st.bars[i], t = f(q.h); if (t.length > p.length) p = t;
+        if (i > 0) c = Math.max(c, Math.abs(q.c / st.bars[i - 1].c - 1) * 100);
+      }
+      p = p.replace(/\d/g, "8"); let chg = "\u2212" + fmtNum(c, 2).replace(/\d/g, "8") + "%";
+      const at = [flat, fsTop.clientWidth, st.frame, maOn].join(":"), was = st.fsLong;      // and never back to shorter ones: the rows do not change under a chart that is moved there and back
+      if (was && was.at === at) { if (was.p.length > p.length) p = was.p; if (was.chg.length > chg.length) chg = was.chg; }
+      st.fsLong = { at: at, p: p, chg: chg };
+      if (flat) for (const el of [fsNums, fsFib]) { el.style.removeProperty("--fit"); el.classList.remove("two"); el._key = null; } else { fsOne.style.removeProperty("--fit"); fsOne._key = null; }
+      const rows = flat ? [fsOne, fsMa] : [fsNums, fsFib, fsMa], keys = rows.map((el) => [el.clientWidth, st.frame, p.length, chg.length, maOn, fsFib.textContent.length].join(":"));
+      if (rows.every((el, i) => el._key === keys[i])) return;
+      fsRow(b, [p, p, p, p], chg, ""); fsMaRow(maOn, () => p);
+      // a row that was one line stays one line when longer numbers come (its letters go smaller than usual): a second line would push the chart
+      rows.forEach((el, i) => { fitRow(el, was && was.at === at && el._key && !el.classList.contains("two") ? 0.62 : 0.74); el._key = keys[i]; });
+    };
+    function setFs(on) {
+      const ov = svg.closest(".ex-overlay");
+      if (!ov || !!on === st.fs) return;
+      if (st.ed) closeEditor(true);
+      if (st.sheet) openTool(null);
+      st.fs = !!on; st.fsFor = null;
+      if (!on) st.turn = false;
+      ov.classList.toggle("fs", st.fs); ov.scrollTop = 0;
+      fsShape();
+      if (opts.onFs) opts.onFs(st.fs);
+      fitSize(); draw();
+    }
+    // ---- the ruler's editor (2.123), user 2026-12-23: "make an option for a full editing of the Fibonacci". Its points: dragged on
+    // the chart, moved a candle or a price step at a time, by date, by typing, marked anew with two taps, or the last rise or
+    // fall as the program measures it. Its levels and its look: fibLook, for every stock. Every change is on the chart at once
+    // and kept; "↶" goes back to what was here when the editor was opened.
+    // a point on a candle, on the very day of a week's or a month's low or high
+    function fibSpot(b, p) {
+      const v = Math.round(p * 10000) / 10000;
+      if (!(b.n > 1)) return { t: b.t, p: v };
+      const hit = st.rows.find((x) => x[0] >= b.t && x[0] <= b.t2 && (Math.abs(x[2] - v) < 1e-6 || Math.abs(x[3] - v) < 1e-6));
+      return { t: hit ? hit[0] : Math.abs(b.c - v) < 1e-6 ? b.t2 : b.t, p: v };
+    }
+    // points that were moved by hand: the earlier one is the start; kept, and drawn
+    function fibKeep() {
+      const P = st.fibPts;
+      if (P && P.a.t > P.b.t) st.fibPts = { a: P.b, b: P.a };
+      st.fibMine = true; saveFibPts(r.symbol, st.fibPts); hold(); soft(true); feChanged();
+    }
+    function feChanged() { const E = st.fibEd; if (E) E.undo.disabled = JSON.stringify(fibKept(r.symbol)) === E.was && JSON.stringify(fibLook()) === E.look; }
+    function stopPick() { if (!st.pick) return; st.pick = null; svg.classList.remove("drawing"); if (st.fibEd && st.fibEd.sync) st.fibEd.sync(); }
+    // two taps: the candle where the move began, the one where it ended; on each the end nearer to the finger, its high or its low
+    function pickPoint(ev) {
+      const at = pointAt(ev), G = st.geo;
+      if (!at) return;
+      const b = st.bars[st.i0 + at.k], q = fibSpot(b, Math.abs(G.y(b.h) - at.py) <= Math.abs(G.y(b.l) - at.py) ? b.h : b.l);
+      st.hover = at.k;
+      if (!st.pick.a) { st.pick.a = q; draw(); return; }
+      if (q.t === st.pick.a.t || q.p === st.pick.a.p) { toast("זה אותו נר. גע בנר אחר, שבו המהלך נגמר."); return; }
+      st.fibPts = { a: st.pick.a, b: q };
+      stopPick(); fibKeep();
+    }
+    function openFib() {
+      if (!fibLines()) setFibLines(true);
+      if (!st.fs) { setFs(true); st.fsFor = "fib"; }
+      openTool("fib");
+      fibAll();
+    }
+    function endFib() { const back = st.fsFor === "fib"; openTool(null); if (back) setFs(false); }
+    // both points on the screen, with a little room before the first
+    function fibAll() {
+      const P = st.fibPts;
+      if (!P || !st.bars.length) return;
+      const up = P.b.p > P.a.p, i = Math.min(fibBar(P.a, up), fibBar(P.b, !up)), i0 = Math.max(0, i - Math.max(4, Math.round((st.bars.length - i) * 0.12)));
+      if (i < 0 || (i >= st.i0 + Math.max(3, Math.round((st.i1 - st.i0) * 0.08)) && fibBar(P.b, !up) < st.i1) || st.bars.length - i0 > maxBars()) return;
+      const from = Math.min(i0, st.v0);
+      st.hover = -1; win(from, st.bars.length - from); offRange(); draw();
+    }
+    function fibEditor() {
+      const E = st.fibEd = { was: JSON.stringify(fibKept(r.symbol)), look: JSON.stringify(fibLook()), sync: null };
+      st.fibSel = true;
+      if (!S.fibTab) S.fibTab = "pts";
+      const head = h("div", { class: "fe-head" }), body = h("div", { class: "fe-body" }), tabs = { pts: fePoints, lv: feLevels, look: feLook };
+      lend(fibRow, head);
+      E.show = (t) => { if (t) S.fibTab = t; stopPick(); E.sync = null; body.replaceChildren(...[].concat(tabs[S.fibTab](E)).filter(Boolean)); body.scrollTop = 0; if (E.sync) E.sync(); feChanged(); };
+      E.undo = h("button", { type: "button", class: "btn sm fe-undo", title: "ביטול השינויים: חזרה למה שהיה כשפתחת את העריכה", "aria-label": "↶ בטל את השינויים", disabled: true, onclick: () => {
+        putFibPts(r.symbol, JSON.parse(E.was)); setFibLook(JSON.parse(E.look)); fibSet(); draw(); E.show(); } }, "↶", h("span", { text: " בטל" }));
+      E.show();
+      return h("div", { class: "fib-ed", role: "group", "aria-label": "עריכת פיבונאצ'י" }, head,
+        h("div", { class: "fe-bar" }, seg([["pts", "נקודות"], ["lv", "רמות"], ["look", "מראה"]], S.fibTab, (t) => E.show(t)), E.undo, h("button", { type: "button", class: "btn sm primary fe-done", text: "✓ סיום", onclick: endFib })), body);
+    }
+    // the two points
+    function fePoints(E) {
+      const cells = {}, low = (k) => (k === "a") === (st.fibPts.b.p > st.fibPts.a.p);
+      const put = (k, q) => { st.fibPts[k] = q; fibKeep(); const at = fibBar(q, low(k)); if (at >= 0 && (at < st.i0 || at >= st.i1)) { hold(); win(at - Math.round(st.vn / 4), st.vn); soft(); } };
+      // a candle back or forward: to its low, or its high; the start stays before the end
+      const step = (k, d) => {
+        const P = st.fibPts, at = P && fibBar(P[k], low(k)) + d, other = P && fibBar(P[k === "a" ? "b" : "a"], !low(k));
+        if (!P || at < 0 || at >= st.bars.length || (k === "a" ? at >= other : at <= other)) return;
+        put(k, fibSpot(st.bars[at], low(k) ? st.bars[at].l : st.bars[at].h));
+      };
+      const days = () => (st.want === "hour" ? (EX_DATA[r.symbol + ":day"] || {}).rows || [] : st.rows);
+      const line = (k) => {
+        const c = cells[k] = { kind: h("span", { class: "muted small" }), day: h("b", { class: "num", dir: "ltr" }) };
+        c.cal = h("input", { type: "date", class: "fe-cal", "aria-label": k === "a" ? "תאריך תחילת המהלך" : "תאריך סוף המהלך" });
+        c.cal.addEventListener("click", () => { try { c.cal.showPicker(); } catch (e) { /* the browser opens it by itself */ } });
+        c.cal.addEventListener("change", () => {
+          const R = days(), x = R.filter((q) => q[0] <= c.cal.value).pop(), P = st.fibPts;
+          if (x && P && c.cal.value >= R[0][0]) put(k, { t: x[0], p: low(k) ? x[3] : x[2] });
+          E.sync();
+        });
+        c.price = h("input", { type: "text", inputmode: "decimal", class: "num fe-price", dir: "ltr", autocomplete: "off", "aria-label": k === "a" ? "מחיר תחילת המהלך" : "מחיר סוף המהלך" });
+        c.price.addEventListener("input", () => { const v = readNum(c.price.value); if (v > 0 && st.fibPts) { st.fibPts[k] = { t: st.fibPts[k].t, p: Math.round(v * 10000) / 10000 }; fibKeep(); } });
+        c.price.addEventListener("focus", () => c.price.select());
+        c.price.addEventListener("keydown", (ev) => { if (ev.key === "Enter") { ev.preventDefault(); c.price.blur(); } });
+        c.price.addEventListener("blur", () => { if (st.fibEd === E && E.sync) E.sync(); });
+        const nudge = (sign) => holdBtn(sign > 0 ? "+" : "−", sign > 0 ? "העלה את המחיר" : "הורד את המחיר", "btn fe-step", (n) => {
+          const P = st.fibPts; if (!P) return;
+          const d = stepOf(P[k].p) * (n > 14 ? 10 : 1), v = Math.max(d, Math.round((P[k].p + sign * d) / d) * d);
+          c.price.blur(); P[k] = { t: P[k].t, p: Math.round(v * 10000) / 10000 }; fibKeep(); }, true);
+        c.el = h("div", { class: "fe-pt" }, h("div", { class: "fe-name" }, h("b", { text: k === "a" ? "תחילת המהלך" : "סוף המהלך" }), " ", c.kind),
+          h("div", { class: "fe-when" }, holdBtn("‹", "נר אחד אחורה", "btn fe-step", () => step(k, -1), true), h("label", { class: "fe-day" }, c.day, c.cal), holdBtn("›", "נר אחד קדימה", "btn fe-step", () => step(k, 1), true)),
+          h("div", { class: "fe-at" }, nudge(-1), c.price, nudge(1)));
+        return c.el;
+      };
+      const hint = h("p", { class: "small fe-hint", "aria-live": "polite" });
+      const found = (k) => { const fb = (rulers() || {})[k]; return fb && fb.from_date ? fb : null; };
+      const last = (text, k) => h("button", { type: "button", class: "ed-chip", text: text, "data-k": k, onclick: () => { stopPick(); st.fibPts = fibAuto(found(k)); fibKeep(); fibAll(); E.sync(); } });
+      const rise = last("↗ העלייה האחרונה", "long"), fall = last("↘ הירידה האחרונה", "fall");
+      const pick = h("button", { type: "button", class: "ed-chip fe-pick", text: "✛ סמן על הגרף", "aria-pressed": "false", onclick: () => { if (st.pick) stopPick(); else { st.pick = { a: null }; svg.classList.add("drawing"); } E.sync(); draw(); } });
+      E.sync = () => {
+        const P = st.fibPts;
+        for (const k of ["a", "b"]) {
+          const c = cells[k], q = P && P[k];
+          c.el.hidden = !P;
+          if (!q) continue;
+          const put1 = (el, key, v) => { if (el[key] !== v) el[key] = v; };
+          put1(c.kind, "textContent", P.a.p === P.b.p ? "" : low(k) ? "שפל" : "שיא");
+          put1(c.day, "textContent", fmtDate(q.t, true) + "/" + q.t.slice(2, 4) + (q.t.length > 10 ? " " + q.t.slice(11, 16) : ""));
+          if (document.activeElement !== c.cal) put1(c.cal, "value", q.t.slice(0, 10));
+          if (document.activeElement !== c.price) put1(c.price, "value", brokerNumber(q.p, r.market));
+        }
+        pick.classList.toggle("on", !!st.pick); pick.setAttribute("aria-pressed", st.pick ? "true" : "false");
+        const say = st.pick ? (st.pick.a ? "עכשיו גע בנר שבו המהלך נגמר." : "גע בגרף, בנר שבו המהלך התחיל.") : P ? "גרור את הנקודות על הגרף, או שנה כאן:" : "אין כאן מהלך שהתוכנה מדדה. סמן אותו בעצמך על הגרף.";
+        if (hint.textContent !== say) hint.textContent = say;
+        hint.classList.toggle("on", !!st.pick);
+        for (const b of [rise, fall]) b.disabled = !found(b.getAttribute("data-k"));
+      };
+      return [hint, line("a"), line("b"), h("div", { class: "fe-chips" }, pick, rise, fall),
+        h("p", { class: "muted small", text: "הנקודות נשמרות למניה הזאת בלבד. \"⟲ אוטומטי\" מחזיר את המדידה של התוכנה, שמתעדכנת לבד." })];
+    }
+    function readNum(text) { const t = String(text).trim().replace(/[\u2212\u2013]/g, "-"); return parseFloat(/,.*\./.test(t) ? t.replace(/,/g, "") : t.replace(",", ".")); }
+    const lookSet = (fn) => { const next = JSON.parse(JSON.stringify(fibLook())); fn(next); setFibLook(next); draw(); feChanged(); };
+    const hues = (cur, on, label) => h("div", { class: "fe-hues", role: "group", "aria-label": label }, FIB_HUES.map(([c, word]) => h("button", { type: "button", class: "fe-hue fc-" + c + (c === cur ? " on" : ""), "aria-label": word, title: word, "aria-pressed": c === cur ? "true" : "false", onclick: () => on(c) })));
+    // which levels, each with its price now, in its color
+    function feLevels(E) {
+      const rows = [], only = (want) => { lookSet((n) => { for (const q of n.lv) q.on = want(q.r); }); E.show(); };
+      for (const q of fibLook().lv.slice().sort((a, b) => (a.r < 0) - (b.r < 0) || Math.abs(a.r) - Math.abs(b.r))) {
+        const name = fibRatio(q.r), tick = h("input", { type: "checkbox", checked: q.on, "aria-label": "רמה " + name }), price = h("span", { class: "num fe-lvp", dir: "ltr" });
+        const mine = (n) => n.lv.find((z) => z.r === q.r);
+        tick.addEventListener("change", () => lookSet((n) => { mine(n).on = tick.checked; }));
+        const pal = h("div", { class: "fe-pal", hidden: true });
+        const hue = h("button", { type: "button", class: "fe-hue fc-" + q.c, "aria-label": "הצבע של " + name, title: "הצבע של " + name, "aria-expanded": "false", onclick: () => {
+          pal.hidden = !pal.hidden; hue.setAttribute("aria-expanded", pal.hidden ? "false" : "true");
+          const fill = () => pal.replaceChildren(hues(mine(fibLook()).c, (c) => { lookSet((n) => { mine(n).c = c; }); hue.className = "fe-hue fc-" + c; fill(); }, "הצבע של " + name));
+          if (!pal.hidden) { fill(); pal.scrollIntoView({ block: "nearest" }); } } });
+        const del = FIB_ALL.includes(q.r) ? null : h("button", { type: "button", class: "btn sm fe-del", text: "✕", "aria-label": "מחק את הרמה " + name, title: "מחק את הרמה", onclick: () => { lookSet((n) => { n.lv = n.lv.filter((z) => z.r !== q.r); }); E.show(); } });
+        rows.push({ r: q.r, price: price, el: h("div", { class: "fe-lv" }, h("label", { class: "fe-lvn" }, tick, h("b", { class: "num", dir: "ltr", text: name }), inFibRange(q.r) ? h("span", { class: "muted small", text: "בטווח" }) : null), price, hue, del, pal) });
+      }
+      const input = h("input", { type: "text", inputmode: "decimal", class: "num fe-new", dir: "ltr", placeholder: "0.886", "aria-label": "רמה חדשה", autocomplete: "off" });
+      const add = () => {
+        const v = Math.round(readNum(input.value) * 10000) / 10000;
+        if (!Number.isFinite(v) || v < -5 || v > 10) { toast("כתוב רמה כמספר, למשל 0.886.", true); return; }
+        if (fibLook().lv.length >= 30 && !fibLook().lv.some((z) => z.r === v)) { toast("אפשר עד 30 רמות. מחק אחת כדי להוסיף.", true); return; }
+        lookSet((n) => { const q = n.lv.find((z) => z.r === v); if (q) q.on = true; else n.lv.push({ r: v, on: true, c: "blue" }); });
+        E.show();
+      };
+      input.addEventListener("keydown", (ev) => { if (ev.key === "Enter") { ev.preventDefault(); add(); } });
+      E.sync = () => { const P = st.fibPts; for (const x of rows) { const v = P ? P.b.p - (P.b.p - P.a.p) * x.r : 0; x.price.textContent = v > 0 ? f(v) : "–"; } };
+      return [h("div", { class: "fe-chips" }, h("button", { type: "button", class: "ed-chip", text: "רק הטווח", onclick: () => only(inFibRange) }), h("button", { type: "button", class: "ed-chip", text: "0 עד 1", onclick: () => only((x) => x >= 0 && x <= 1) }), h("button", { type: "button", class: "ed-chip", text: "גם יעדים", onclick: () => only((x) => x <= 1) })),
+        h("div", { class: "fe-lvs" + (fibLook().lv.some((q) => !FIB_ALL.includes(q.r)) ? " own" : "") }, rows.map((x) => x.el)),
+        h("div", { class: "fe-add" }, input, h("button", { type: "button", class: "btn sm", text: "+ הוסף רמה", onclick: add })),
+        h("p", { class: "muted small", text: "0 = סוף המהלך, 1 = תחילתו. מתחת ל-0: יעד מעבר לסוף המהלך. הרמות והצבעים נשמרים לכל המניות. הקריאה \"תיקון תקין\" נשארת לפי הטווח 0.382 עד 0.618, גם בסריקה." })];
+    }
+    // how it is drawn
+    function feLook(E) {
+      const L = fibLook(), row = (word, el) => h("div", { class: "fe-look" }, h("span", { text: word }), el);
+      const pick = (key, items, num2) => seg(items, L[key], (v) => lookSet((n) => { n[key] = num2 ? +v : v; }));
+      const yes = (key, word) => { const i = h("input", { type: "checkbox", checked: L[key] }); i.addEventListener("change", () => lookSet((n) => { n[key] = i.checked; })); return h("label", { class: "fe-yes" }, i, h("span", { text: word })); };
+      const one = L.lv.every((q) => q.c === L.lv[0].c) ? L.lv[0].c : null;
+      return [row("צבע אחד לכולן", hues(one, (c) => { lookSet((n) => { for (const q of n.lv) q.c = c; }); E.show(); }, "צבע אחד לכל הרמות")),
+        row("עובי", pick("w", [[1, "דק"], [2, "רגיל"], [3, "עבה"]], true)),
+        row("סוג הקו", pick("line", [["dash", "מקווקו"], ["solid", "רציף"], ["dot", "נקודות"]])),
+        row("אורך", seg([["", "מהמהלך והלאה"], ["1", "כל הרוחב"]], L.wide ? "1" : "", (v) => lookSet((n) => { n.wide = v === "1"; }))),
+        row("רקע", pick("fill", [["none", "בלי"], ["range", "רק הטווח"], ["all", "בין כל הרמות"]])),
+        row("כיתוב", pick("word", [["ratio", "0.618"], ["pct", "61.8%"]])),
+        yes("price", "מחיר ליד כל רמה"), yes("diag", "קו בין שתי הנקודות"),
+        h("button", { type: "button", class: "btn sm fe-fresh", text: "⟲ החזר רמות ומראה לברירת המחדל", onclick: () => { setFibLook(null); draw(); E.show(); } }),
+        h("p", { class: "muted small", text: "המראה נשמר לכל המניות." })];
+    }
+    // 2.121: the chart comes first. What is needed at every look is above it (the frame, the range, the candle's numbers);
+    // the rest is one tap away under it.
+    const fold = (label, body) => {
+      body.hidden = true;
+      const btn = h("button", { class: "btn sm ex-foldbtn", type: "button", "aria-expanded": "false", text: label, onclick: () => {
+        const open = body.hidden;
+        for (const x of folds) { x.body.hidden = x.body !== body || !open; x.btn.setAttribute("aria-expanded", x.body.hidden ? "false" : "true"); x.btn.classList.toggle("on", !x.body.hidden); }
+        if (open) body.scrollIntoView({ block: "nearest", behavior: "smooth" });
+      } });
+      folds.push({ body: body, btn: btn });
+      return btn;
+    };
+    const folds = [];
+    const how = h("div", { class: "muted small ex-how", text: big && touchy
+        ? HELP_TOUCH
+        : big ? HELP_MOUSE
+        : "לחיצה על הגרף פותחת אותו גדול, עם כל האפשרויות. \"⤢ מסך מלא\": רק הגרף, על כל המסך." });
+    const boxEl = h("div", { class: "chartbox ex-box" + (phoneBig ? " ex-phone" : "") }, phoneBig ? fsTop : null,
+      h("div", { class: "ex-tools ex-top" }, frameSeg, rangeBox, phoneBig ? null : modeSeg, phoneBig ? null : ma5),
+      autoNote, info, h("div", { class: "ex-legend" }, maBar, fibRow), h("div", { class: "ex-mid" }, place, big ? fsSheet : null, phoneBig ? fsTools : null),
+      h("div", { class: "ex-tools ex-under" }, alertBtn, phoneBig ? fold("נרות / קו", h("div", { class: "ex-fold ex-tools" }, modeSeg, ma5)) : null,
+        fold("✎ ציור", drawTools), big ? fold("? איך משתמשים", how) : null,
+        big ? null : h("button", { class: "btn sm", type: "button", text: "⤢ מסך מלא", onclick: () => openExplorer(r, true) })),
+      ...folds.map((x) => x.body), big ? null : how, check, msg);
+    boxEl._fit = () => { if (st.fs) fsShape(); fitSize(); };
+    boxEl._fs = (on) => (on === undefined ? st.fs : setFs(on));
+    boxEl._edit = openFib;
+    boxEl._back = () => {                                         // the back button (Esc): one step at a time
+      if (st.ed) { closeEditor(); return true; }
+      if (st.pick) { stopPick(); draw(); return true; }
+      if (st.sheet === "fib") { endFib(); return true; }
+      if (st.sheet) { openTool(null); return true; }
+      if (st.fs) { setFs(false); return true; }
+      return false;
+    };
+    load(home);
+    if (big) setTimeout(liveTick, 60);
     return boxEl;
   }
-  function openExplorer(r) {
+  // whole (2.123): straight to the full screen ("fib": with the ruler's editor), and leaving it closes the chart - back to the
+  // place it was opened from
+  function openExplorer(r, whole) {
     let resizing = 0;
     // 2.90, user 2026-12-17 (a voice call): closing the chart (also with the phone's back button) went back to the top
     // of the list. The list is drawn again (lines and price alerts may have changed), at the same place.
-    const y0 = window.scrollY;
-    const onResize = () => { clearTimeout(resizing); resizing = setTimeout(() => { const old = overlay.querySelector(".chartbox"); if (old) old.replaceWith(chartPanel(r, { big: true })); }, 250); };
-    const close = () => { overlay.remove(); document.removeEventListener("keydown", onKey); window.removeEventListener("resize", onResize); document.body.classList.remove("ex-open"); render(y0); };
-    const onKey = (ev) => { if (ev.key === "Escape") close(); };
+    const y0 = window.scrollY, width = () => document.documentElement.clientWidth, box = () => overlay.querySelector(".chartbox");
+    // a turned phone or a resized window: the same chart takes its new size, so what was chosen, zoomed or typed stays
+    // (2.123; before, a turned phone built it again from the start). Only a window that crossed from a phone's width to a
+    // computer's is built again: the buttons stand elsewhere there
+    let lastW = width(), native = false, left = 0;
+    const onResize = () => { clearTimeout(resizing); resizing = setTimeout(() => {
+      const old = box(), w = width(), el = document.activeElement, typing = el && el.tagName === "INPUT" && el.type === "text";
+      if (!old) return;
+      if ((w <= 900) !== (lastW <= 900)) {
+        const on = old._fs(), next = panel();
+        overlay.classList.remove("fs", "turn", "wide"); old.replaceWith(next);
+        if (on) next._fs(true);
+      } else if (Math.abs(w - lastW) >= 2 || !typing) old._fit();
+      lastW = w;
+    }, 250); };
+    const fsBtn = h("button", { class: "btn sm ex-fs", type: "button", "data-help": "chart-full", text: "⤢ מסך מלא", onclick: () => { const on = !box()._fs(); box()._fs(on); if (on) wholeWindow(); } });
+    const panel = () => chartPanel(r, { big: true, onFs: (on) => {
+      fsBtn.textContent = on ? "⤡ יציאה ממסך מלא" : "⤢ מסך מלא";
+      if (on) return;
+      if (native && document.fullscreenElement) { native = false; document.exitFullscreen().catch(() => {}); }
+      if (whole) close();
+    } });
+    // on a computer (and in a phone's browser) the browser's own bars go too; the app on the phone has none
+    const wholeWindow = () => {
+      const el = document.documentElement;
+      if ((S.state || {}).android || !document.fullscreenEnabled || !el.requestFullscreen || document.fullscreenElement) return;
+      el.requestFullscreen().then(() => { native = true; }, () => { /* refused: the window as it is */ });
+    };
+    const onNative = () => { if (document.fullscreenElement || !native) return; native = false; left = Date.now(); const b = box(); if (b && b._fs()) b._fs(false); };
+    const close = () => {
+      if (native && document.fullscreenElement) document.exitFullscreen().catch(() => {});
+      native = false; overlay.remove(); document.removeEventListener("keydown", onKey); document.removeEventListener("fullscreenchange", onNative); window.removeEventListener("resize", onResize); document.body.classList.remove("ex-open"); render(y0);
+      fibNotes(); for (const c of [...LIVE_CHARTS]) if (!c.big && c.symbol === r.symbol && c.on()) c.again();
+    };
+    // Esc and the phone's back button: what is open on the chart first (2.123), then the full screen, then the chart
+    const onKey = (ev) => { if (ev.key !== "Escape" || Date.now() - left < 400) return; const b = box(); if (!(b && b._back && b._back())) close(); };
     document.addEventListener("keydown", onKey);
+    document.addEventListener("fullscreenchange", onNative);
     window.addEventListener("resize", onResize);
     document.body.classList.add("ex-open");
     const overlay = h("div", { class: "ex-overlay", role: "dialog", "aria-modal": "true", "aria-label": "גרף מלא של " + shownSymbol(r) },
       h("div", { class: "ex-panel" },
         h("div", { class: "ex-head" },
-          h("h2", {}, h("span", { class: "ltr", text: shownSymbol(r) }), r.name ? h("span", { class: "muted small", text: "  " + r.name }) : null),
-          h("button", { class: "btn sm", type: "button", text: "סגור ✕", onclick: close })),
-        chartPanel(r, { big: true })));
+          h("h2", {}, h("span", { class: "ltr", text: shownSymbol(r) }), r.name ? h("span", { class: "muted small ex-name", dir: "auto", text: r.name }) : null),
+          h("div", { class: "ex-headbtns" }, fsBtn, h("button", { class: "btn sm", type: "button", text: "סגור ✕", onclick: close }))),
+        panel()));
     overlay.addEventListener("click", (ev) => { if (ev.target === overlay) close(); });
     document.body.append(overlay);
+    if (whole) { box()._fs(true); wholeWindow(); if (whole === "fib") box()._edit(); }
   }
   function explorerButton(r) {
-    return h("button", { class: "btn", type: "button", text: "⤢ גרף במסך מלא", onclick: (ev) => { ev.stopPropagation(); openExplorer(r); } });
+    return h("button", { class: "btn", type: "button", text: "⤢ גרף במסך מלא", onclick: (ev) => { ev.stopPropagation(); openExplorer(r, true); } });
   }
 
-  // The monthly candles the trend condition is measured on (completed months only), with the correction's low.
-  function monthlyChart(r) {
-    const b = r.pb || {}, mc = b.month_candles || [];
-    if (mc.length < 2) return null;
-    const n = mc.length, W = 360, H = 170, pad = { l: 8, r: 64, t: 10, b: 24 }, f = priceFmt(r.market);
-    const d = { open: mc.map((m) => m.open), high: mc.map((m) => m.high), low: mc.map((m) => m.low), close: mc.map((m) => m.close) };
-    const lo0 = Math.min(...d.low, r.group === "long" || !r.group ? (b.low || Infinity) : Infinity), hi0 = Math.max(...d.high, r.group === "short" ? (b.high || 0) : 0), m0 = (hi0 - lo0) * 0.05;
-    const lo = lo0 - m0, hi = hi0 + m0;
-    const slot = (W - pad.l - pad.r) / n, x = (i) => pad.l + (i + 0.5) * slot, y = (v) => pad.t + (1 - (v - lo) / (hi - lo)) * (H - pad.t - pad.b);
-    const svg = s("svg", { width: "100%", viewBox: "0 0 " + W + " " + H, role: "img", "aria-label": "גרף חודשי של " + shownSymbol(r) });
-    for (const v of niceTicks(lo, hi, 4)) {
-      svg.append(s("line", { class: "pc-grid", x1: pad.l, x2: W - pad.r, y1: y(v), y2: y(v) }));
-      const t = s("text", { class: "pc-ylab", x: W - pad.r + 6, y: y(v) + 4 }); t.textContent = f(v); svg.append(t);
-    }
-    mc.forEach((m, i) => { if (i % 2 === n % 2 || n <= 6) { const t = s("text", { class: "pc-xlab", x: x(i), y: H - 8, "text-anchor": "middle" }); t.textContent = m.month.slice(5) + "/" + m.month.slice(2, 4); svg.append(t); } });
-    const mark = r.group === "short" ? b.high : r.group === "base" ? b.high : b.low;
-    if (mark && mark >= lo && mark <= hi) {
-      svg.append(s("line", { class: "pc-res", x1: pad.l, x2: W - pad.r, y1: y(mark), y2: y(mark) }));
-      const t = s("text", { class: "pc-tag", x: pad.l + 2, y: y(mark) - 4 }); t.textContent = r.group === "short" ? "שיא התיקון" : r.group === "base" ? "שיא הדשדוש" : "תחתית התיקון"; svg.append(t);
-    }
-    const g = s("g"); svg.append(g);
-    const bw = Math.max(3, Math.min(18, slot * 0.6));
-    drawOHLC(g, chartMode(), d, x, y, bw);
-    return h("div", { class: "chartbox" },
-      h("div", { class: "charthead" }, h("div", { class: "cap", text: "הגרף החודשי: " + n + " החודשים האחרונים שהסתיימו. כל נר הוא חודש." }),
-        modeSwitch(chartMode(), (m) => drawOHLC(g, m, d, x, y, bw))), svg);
-  }
   function pbDetail(r0) {
     // 2.50: a short still bouncing up shows its early 1:1 proposal (and can open it in the simulator)
     const early = !r0.plan && r0.plan_early && r0.group === "short";
@@ -5798,11 +7282,14 @@
     const b = r.pb || {}, g = r.group || "long";
     const fact = (label, value) => h("div", {}, h("span", { class: "muted", text: label }), h("b", {}, value));
     const eng = engineOf(r), sh = g === "short";
-    const facts = eng !== "pullback" && g !== "base" && g !== "formula"
+    const facts = eng === "spike"
+      ? [fact("הזינוק", [num(fmtSigned(b.up_pct)), " ב-" + b.up_days + " ימים ברצף"]),
+         fact("מתחת לממוצע 200", num(fmtNum(b.under200_pct, 1) + "%")), fact("תנודה יומית רגילה (ATR)", num(fmtNum(b.atr_pct, 1) + "%"))]
+      : eng !== "pullback" && g !== "base" && g !== "formula"
       ? [fact(eng === "bounce" ? (sh ? "קו ההתנגדות" : "קו התמיכה") : (sh ? "קו התמיכה" : "קו ההתנגדות"), num(fmtPrice(b.level, r.market) + (b.level_date ? " (" + fmtDate(b.level_date, true) + ")" : ""))),
          eng === "bounce" ? fact("מרחק מהקו", num(fmtNum(b.beyond_pct, 1) + "%"))
            : fact(sh ? "נשבר ב-" : "נפרץ ב-", num(b.break_date ? fmtDate(b.break_date, true) : "–")),
-         eng === "breakout" ? fact(sh ? "ימים מתחת לקו" : "ימים מעל הקו", num(String(b.days_above || 1))) : eng === "retest" ? fact("חזר לקו", "ובדק אותו מהצד השני") : null,
+         eng === "breakout" ? fact(unitsOf(isWeek(r)) + (sh ? " מתחת לקו" : " מעל הקו"), num(String(b.days_above || 1))) : eng === "retest" ? fact("חזר לקו", "ובדק אותו מהצד השני") : null,
          r.overall ? fact("ציון כללי", [num(String(r.overall.score)), " ", h("span", { class: "muted small", text: "/100" })]) : null]
       : g === "base"
       ? [fact("שיא הדשדוש", num(fmtPrice(b.high, r.market) + " (" + fmtDate(b.top_date, true) + ")")),
@@ -5823,9 +7310,10 @@
       g === "base" ? null : warnEl(r0),
       rangeAlertButton(r),
       why,
+      mktNote(r),
       planBox(r),
       chartPanel(r, { compact: true }),
-      fibBox(r),
+      eng === "spike" ? null : fibBox(r),
       h("div", { class: "tvbar" }, h("a", { class: "btn primary tvbtn", href: tvLink(r), target: "_blank", rel: "noopener", text: "TradingView" }), ...researchButtons(r)),
       newsBox(r),
       (() => { const holder = h("div", {}); const b2 = h("button", { class: "btn small", type: "button", text: "עסקה ידנית בסימולטור", onclick: (ev) => { ev.stopPropagation();
@@ -5836,7 +7324,7 @@
         fact("מחזור יומי ממוצע", [num(fmtBig(r.turnover)), " ", r.market === "TA" ? "₪" : "$"]),
         fact("שווי שוק", num(capText(r))),
         r.sector_label || r.sector ? fact("ענף", r.sector_label && r.sector_label !== "לא ידוע" ? r.sector_label : r.sector || "לא ידוע") : null,
-        r.group_label ? fact("קבוצת מניות", r.group_label) : null));
+        r.group_label ? fact("קבוצת מניות", r.group_label) : null, ...(g === "base" ? [] : aroundFacts(r, fact))));
   }
   function statsBlock(sum) {
     const c = sum.counts || {};
@@ -5844,14 +7332,19 @@
     if (sum.strategy === "pullback") {      // the breakout filters did not run: no table of them
       return h("section", { class: "stats" }, h("h2", { text: "מה קרה בסריקה" }),
         h("div", { class: "funnel" },
-          item("מניות ברשימות", c.universe), item("התקבלו נתונים", c.with_data), item("עשו תיקון של 2 ימים לפחות", c.candidates),
+          item("מניות ברשימות", c.universe), c.checked === undefined ? item("התקבלו נתונים", c.with_data) : item("נבדקו", c.checked), item("עשו תיקון של " + (sum.frame === "week" ? "שבועיים" : "2 ימים") + " לפחות", c.candidates),
           item("ללא נתונים", c.no_data), c.stale ? item("בלי נתון ליום המסחר האחרון", c.stale) : null,
+          c.checked !== undefined && c.short_history ? item("היסטוריה קצרה מדי", c.short_history) : null,
+          c.late_filled ? item("הנתון של היום האחרון הגיע באיחור והושלם עכשיו", c.late_filled) : null,
           c.suspect_data ? item("נתונים שגויים במקור", c.suspect_data) : null));
     }
     const box = h("section", { class: "stats" }, h("h2", { text: "מה קרה בסריקה" }),
       h("div", { class: "funnel" },
         item("מניות ברשימות", c.universe), item("התקבלו נתונים", c.with_data), item("עברו את סף הנזילות", c.liquid),
         item("עברו את תנאי החובה", c.candidates), item("ללא נתונים", c.no_data),
+        c.checked !== undefined && c.stale ? item("בלי נתון ליום המסחר האחרון", c.stale) : null,
+        c.checked !== undefined && c.short_history ? item("היסטוריה קצרה מדי", c.short_history) : null,
+        c.late_filled ? item("הנתון של היום האחרון הגיע באיחור והושלם עכשיו", c.late_filled) : null,
         c.suspect_data ? item("נתונים שגויים במקור", c.suspect_data) : null));
     const table = h("table", { class: "plain" }, h("thead", {}, h("tr", {},
       ["מסנן", "משקל", "עברו", "כמעט", "לא עברו", "אין נתון"].map((t) => h("th", { scope: "col", text: t })))));
@@ -5882,7 +7375,7 @@
     for (const g of ["long", "short"]) {
       const rows = (run.results || []).filter((r) => r.group === g && (!pass || pass(r)) && pbPass(r, Object.assign({}, P0, { group: g }), minMonths))
         .sort((x, y) => ((y.overall || {}).score || 0) - ((x.overall || {}).score || 0));
-      for (const eng of ENGINE_ORDER) for (const r of rows) if (engineOf(r) === eng) out.push(r);
+      for (const eng of enginesOf(g)) for (const r of rows) if (engineOf(r) === eng) out.push(r);
     }
     return out;
   }
@@ -5890,45 +7383,135 @@
     const g = r.group === "short" ? "short" : "long";
     return (g === "short" ? "שורט" : "לונג") + " · " + String((ENGINE_NAME[g] || {})[engineOf(r)] || engineOf(r)).replace(/ \(שורט\)$/, "");
   }
-  function shareText(run, rows) {
-    const sum = run.summary || {};
-    const lines = ["YAIR TRADE · " + fmtDate(sum.as_of || run.finished || run.started), ""];
-    for (const r of rows) lines.push(shownSymbol(r) + (r.name ? " (" + r.name + ")" : "") + " · " + shareTrade(r));
-    lines.push("", "זו הצעת חישוב ולא ייעוץ השקעות.");
+  // 2.125, user 2026-12-23: "when I choose stocks in the results and mark them, let me also export the names with a very short
+  // summary of why the filter chose them, to share as text with a friend, on the platforms". So: what the engine looks for and
+  // what it found in this stock, in a few words. No price, no score, no plan (2.86: only what is needed)
+  const shareDays = (n, week) => n === 1 ? (week ? "שבוע אחד" : "יום אחד") : n === 2 ? (week ? "שבועיים" : "יומיים") : n + " " + unitsOf(week);
+  const sharePct = (v) => fmtNum(Math.abs(v), Math.abs(v) < 10 ? 1 : 0).replace(/\.0$/, "") + "%";
+  // again: a second engine that found the same stock (the trend was already said)
+  function shareWhy(r, months, again) {
+    const b = r.pb || {}, sh = r.group === "short", e = engineOf(r), is = (v) => v !== null && v !== undefined;
+    const say = (...x) => x.filter(Boolean).join(", "), misses = hardFails(b).length ? "לא עברה את כל המסנן" : "";
+    if (r.group === "formula") return "איתות של הנוסחה \"" + ((r.formula || {}).label || "") + "\"";
+    const week = isWeek(r);
+    if (r.group === "base") return say("דשדוש של " + b.days + (week ? " שבועות" : " ימי מסחר") + (b.capped ? " ויותר" : ""), { top: "ליד התקרה", mid: "באמצע הטווח", floor: "ליד הרצפה" }[basePart(r)]);
+    if (r.group !== "long" && !sh) {                             // the breakout scan (its lists by score)
+      return say("פרצה התנגדות" + (r.breakout_date ? " ב-" + fmtDate(r.breakout_date, true) : "") + (is(r.vol_ratio) ? " במחזור פי " + fmtNum(r.vol_ratio, 1).replace(/\.0$/, "") : ""),
+        r.base_days ? "אחרי דשדוש של " + r.base_days + " ימי מסחר" : "");
+    }
+    if (e === "spike") return say("מניה חלשה שזינקה " + b.up_days + " ימים ברצף (" + sharePct(b.up_pct) + ")", "עדיין " + sharePct(b.under200_pct) + " מתחת לממוצע 200", "למכירה רק אם תעלה עוד, ורק ביום המסחר הבא");
+    const trend = !again && (week ? b.trend : Object.values(b.monthly || {}).some((n) => n >= months)) ? (sh ? "מגמת ירידה" : "מגמת עלייה") : "";
+    const off = is(b.beyond_pct) ? " (" + sharePct(b.beyond_pct) + ")" : "";
+    if (e === "breakout") return say(trend, sh ? "שברה תמיכה" : "פרצה התנגדות", (b.days_above > 1 ? shareDays(b.days_above, week) : week ? "שבוע ראשון" : "יום ראשון") + (sh ? " מתחת לקו" : " מעל הקו") + off, misses);
+    if (e === "bounce") return say(trend, (sh ? "עלתה לקו התנגדות וחזרה לרדת" : "ירדה לקו תמיכה וחזרה לעלות") + (off ? off.replace(")", " מהקו)") : ""), misses);
+    if (e === "retest") return say(trend, (sh ? "שברה תמיכה" : "פרצה התנגדות") + (b.break_date ? " ב-" + fmtDate(b.break_date, true) : ""), sh ? "חזרה לקו ונדחתה ממנו" : "חזרה לקו והחזיקה מעליו", misses);
+    const up = sh ? " למעלה" : "", fb = fibOf(r), fib = fb && fibRead(fb, r.group).ok ? "פיבונאצ'י " + fmtNum(fb.pct, 1).replace(/\.0$/, "") + "%" : is(b.depth_pct) ? sharePct(b.depth_pct) : "";
+    const size = say(b.down_days ? shareDays(b.down_days, week) : "", fib);
+    if (b.state !== "rebound") {
+      return say(trend, (b.early && !b.rebound_wait ? "בתחילת תיקון" : "באמצע תיקון") + up + (size ? " (" + size + ")" : ""), b.rebound_wait ? "מחכה לנר אישור" : "עוד בלי נר חזרה", misses);
+    }
+    const k = b.rebound || [], color = sh ? "אדום" : "ירוק", two = sh ? "אדומים" : "ירוקים";
+    const candle = b.cover === "two" ? "שני נרות " + two + " בולעים" : b.cover || k.includes("engulf") ? "נר " + color + " בולע" : k.includes("big") ? "נר " + color + " גדול" : k.length ? "שני נרות " + two : "נר חזרה";
+    return say(trend, "תיקון" + up + " של " + shareDays(b.down_days || 1, week) + (fib ? " (" + fib + ")" : "") + " ו" + candle + (b.confirmed ? " עם אישור" : ""), misses);
+  }
+  // the company's name without the letters of its registration ("Western Digital Corporation")
+  function shareName(r) {
+    let n = String(r.name || "").trim(), was = "";
+    while (was !== n) { was = n; n = n.replace(/[\s,]+(?:(?:&|and)\s+(?:Co|Company)|Inc|Incorporated|Corp|Corporation|Ltd|Limited|Co|PLC|N\.?\s?V|S\.?\s?A|L\.?\s?P|LLC|AG|SE|בע["״]מ)\.?$/i, "").trim(); }
+    if (n.length > 44) n = n.slice(0, 42).replace(/[\s,&-]+\S*$/, "") + "…";       // a fund's name can be longer than its reason
+    return n && n.toUpperCase() !== shownSymbol(r).toUpperCase() ? n : "";
+  }
+  // each line begins with a mark of a right-to-left line: a line that begins with a symbol was laid out from the left in WhatsApp
+  // and in the mail, and its Hebrew came out in the wrong order
+  const RTL = "\u200f", LTR = "\u200e";
+  const shareHead = (r) => { const n = shareName(r); return shownSymbol(r) + (n ? " (" + n + ")" : "") + LTR; };
+  const shareSide = (r) => r.group === "formula" ? ((r.formula || {}).side === "short" ? "short" : "long") : r.group === "short" || r.group === "base" ? r.group : "long";
+  const SHARE_SIDES = { long: "לונג ↑ (קנייה)", short: "שורט ↓ (מכירה בחסר)", base: "דשדוש (מעקב, בלי עסקה)" };
+  function shareWhen(run, rows) {
+    const day = {}, sum = run.summary || {};
+    for (const r of rows) if (r.signal_date && !(day[r.market] >= r.signal_date)) day[r.market] = r.signal_date;
+    const all = [...new Set(Object.values(day))];
+    return all.length > 1 ? Object.keys(day).map((m) => marketLabel(m) + " " + fmtDate(day[m], true)).join(", ") : fmtDate(all[0] || sum.as_of || run.finished || run.started);
+  }
+  function shareText(run, rows, why) {
+    const months = (((run.summary || {}).pullback || {}).months) || 3;
+    const lines = [RTL + "YAIR TRADE" + LTR + " · לפי הסגירה של " + shareWhen(run, rows) + ((run.summary || {}).frame === "week" ? " · גרף שבועי" : "")];
+    if (!why) { lines.push(""); for (const r of rows) lines.push(RTL + shareHead(r) + " · " + shareTrade(r)); }
+    else for (const g of ["long", "short", "base"]) {
+      const of = new Map();
+      for (const r of rows) if (shareSide(r) === g) of.set(r.symbol, (of.get(r.symbol) || []).concat(r));
+      if (of.size) lines.push("", RTL + SHARE_SIDES[g]);
+      for (const x of of.values()) lines.push(RTL + "• " + shareHead(x[0]) + ": " + x.map((r, i) => shareWhy(r, months, i > 0)).join(". גם "));
+    }
+    lines.push("", RTL + "זו הצעת חישוב ולא ייעוץ השקעות.");
     return lines.join("\n");
   }
-  async function shareSend(text) {
-    try {
-      if (window.ytNativeShare) { await window.ytNativeShare("yair-trade.txt", "text/plain", text); return true; }
-      if (navigator.share) { await navigator.share({ title: "YAIR TRADE", text }); return true; }
-    } catch (e) { if (e && e.name === "AbortError") return false; }
-    try { await navigator.clipboard.writeText(text); toast("הרשימה הועתקה. אפשר להדביק אותה בוואטסאפ או במייל."); return true; }
-    catch (e) { toast("השיתוף נחסם בדפדפן הזה. אפשר להעתיק את הטקסט מהחלון.", true); return false; }
+  // a window of apps to send to: the phone's (the app asks Android for it, 2.125: until now it could only copy), or the browser's
+  const shareCan = () => !!((S.state || {}).android || window.ytNativeShare || navigator.share);
+  // to: "" - that window; "whatsapp"; "copy"
+  async function shareSend(text, to) {
+    if (to !== "copy") {
+      try {
+        if (window.ytNativeShare) { await window.ytNativeShare("yair-trade.txt", "text/plain", text); return true; }
+        if ((S.state || {}).android) { const r = await api("/api/share", { text, to: to || "" }); if (r && r.ok) return true; throw new Error((r && r.message) || ""); }
+        // a link carries a few thousand letters; a longer list is copied, and WhatsApp opens for it
+        if (to === "whatsapp") {
+          const link = "https://wa.me/?text=" + encodeURIComponent(text), fits = link.length < 6000;
+          if (!fits && !await toClipboard(text)) { toast("הרשימה ארוכה מדי לקישור, וההעתקה נחסמה כאן. אפשר לסמן את הטקסט בחלון ולהעתיק.", true); return false; }
+          if (!fits) toast("הרשימה ארוכה, אז היא הועתקה. בוואטסאפ: פותחים שיחה ומדביקים.");
+          window.open(fits ? link : "https://web.whatsapp.com/", "_blank", "noopener");
+          return true;
+        }
+        if (navigator.share) { await navigator.share({ title: "YAIR TRADE", text }); return true; }
+      } catch (e) { if (e && e.name === "AbortError") return false; }
+    }
+    const ok = await toClipboard(text);
+    if (!ok) toast("ההעתקה נחסמה כאן. אפשר לסמן את הטקסט בחלון ולהעתיק.", true);
+    else toast(to === "copy" || !shareCan() ? "הטקסט הועתק. אפשר להדביק אותו בכל מקום." : "חלון השיתוף לא נפתח, אז הטקסט הועתק. אפשר להדביק אותו בוואטסאפ או במייל.");
+    return ok;
   }
-  function shareResults(run, pass) {
+  function shareWhyOn() { try { return localStorage.getItem("shareWhy") !== "0"; } catch (e) { return S.shareWhy !== false; } }
+  // marked (2.125): the stocks that were marked in the results; without it, a list to choose from
+  function shareResults(run, pass, marked) {
     const old = $("#share-pick");
     if (old) old.remove();
-    const rows = shareRows(run, pass);
-    const chosen = new Set(S.shareSel && S.shareSel.run === run.id ? S.shareSel.keys : []);
+    const rows = marked || shareRows(run, pass);
     const keyOf = (r) => r.symbol + "|" + r.group + "|" + engineOf(r);
-    const close = () => { S.shareSel = { run: run.id, keys: [...chosen] }; box.remove(); document.removeEventListener("keydown", onKey); };
+    const chosen = new Set(marked ? rows.map(keyOf) : S.shareSel && S.shareSel.run === run.id ? S.shareSel.keys : []);
+    const from = document.activeElement;
+    const close = () => {
+      if (!marked) S.shareSel = { run: run.id, keys: [...chosen] };
+      box.remove(); document.removeEventListener("keydown", onKey);
+      if (from && from.isConnected && from.focus) from.focus({ preventScroll: true });
+    };
     const onKey = (ev) => { if (ev.key === "Escape") close(); };
     const picked = () => rows.filter((r) => chosen.has(keyOf(r)));
-    const preview = h("pre", { class: "share-preview small", "data-help": "share-pick" });
-    const go = h("button", { type: "button", class: "btn primary", "data-help": "share-pick" });
+    const text = () => shareText(run, picked(), why.checked);
+    const preview = h("pre", { class: "share-preview small" + (marked ? " whole" : ""), "data-help": "share-pick", tabindex: "0", "aria-label": "הטקסט שיישלח" });
+    const why = h("input", { type: "checkbox", checked: shareWhyOn() });
+    why.addEventListener("change", () => { S.shareWhy = why.checked; try { localStorage.setItem("shareWhy", why.checked ? "1" : "0"); } catch (e) { /* lasts until the window closes */ } refresh(); });
+    let busy = false;                                            // two quick taps: one window of apps
+    const send = async (to) => {
+      if (busy) return;
+      busy = true;
+      try { if (await shareSend(text(), to) && to !== "copy" && shareCan()) close(); } finally { busy = false; }
+    };
+    const go = h("button", { type: "button", class: "btn primary", "data-help": "share-pick", onclick: () => send("") });
+    const wa = h("button", { type: "button", class: "btn", "data-help": "share-pick", text: "וואטסאפ", onclick: () => send("whatsapp") });
+    const cp = h("button", { type: "button", class: "btn", "data-help": "share-pick", text: "העתק טקסט", onclick: () => send("copy") });
     const boxes = [];
     const refresh = () => {
-      const n = picked().length;
+      const n = new Set(picked().map((r) => r.symbol + "|" + r.group)).size;
       go.textContent = n ? "📤 שתף " + (n === 1 ? "מניה אחת" : n + " מניות") : "📤 שתף";
-      go.disabled = !n;
-      preview.textContent = n ? shareText(run, picked()) : "בחר מניה אחת או יותר. כאן תראה בדיוק מה יישלח.";
+      go.disabled = wa.disabled = cp.disabled = !n;
+      preview.textContent = n ? text() : "בחר מניה אחת או יותר. כאן תראה בדיוק מה יישלח.";
       for (const [b, r] of boxes) b.checked = chosen.has(keyOf(r));
-      count.textContent = n + " מתוך " + rows.length + " נבחרו";
+      count.textContent = picked().length + " מתוך " + rows.length + " נבחרו";
     };
     const count = h("span", { class: "muted small" });
     const list = h("div", { class: "share-list" });
     let lastG = null, lastE = null;
-    for (const r of rows) {
+    for (const r of marked ? [] : rows) {
       const g = r.group, e = engineOf(r);
       if (g !== lastG) { list.append(h("h3", { class: "share-side " + g, text: g === "short" ? "שורט ↓ (מכירה בחסר)" : "לונג ↑ (קנייה)" })); lastG = g; lastE = null; }
       if (e !== lastE) { list.append(h("div", { class: "share-eng muted small", text: String((ENGINE_NAME[g] || {})[e] || e).replace(/ \(שורט\)$/, "") })); lastE = e; }
@@ -5936,25 +7519,48 @@
       cb.addEventListener("change", () => { if (cb.checked) chosen.add(keyOf(r)); else chosen.delete(keyOf(r)); refresh(); });
       boxes.push([cb, r]);
       list.append(h("label", { class: "chk share-row" }, cb, h("b", { class: "ltr", text: shownSymbol(r) }),
-        r.name ? h("span", { class: "muted small share-name", text: r.name }) : null));
+        r.name ? h("span", { class: "muted small share-name", dir: "auto", text: r.name }) : null));
     }
-    go.addEventListener("click", async () => { if (await shareSend(shareText(run, picked()))) close(); });
     const allBtn = h("button", { type: "button", class: "btn small", text: "בחר הכל", onclick: () => { for (const r of rows) chosen.add(keyOf(r)); refresh(); } });
     const noneBtn = h("button", { type: "button", class: "btn small", text: "נקה", onclick: () => { chosen.clear(); refresh(); } });
     const box = h("div", { id: "share-pick", class: "tvt-back", role: "dialog", "aria-modal": "true", "aria-label": "שיתוף מניות" },
-      h("div", { class: "tvt-card card" },
+      h("div", { class: "tvt-card card", tabindex: "-1" },
         h("div", { class: "tvt-head" }, helpOn(h("h2", { text: "📤 שיתוף מניות" }), "share-pick"),
           h("button", { class: "btn small", type: "button", text: "סגור", onclick: close })),
-        h("p", { class: "muted small", text: "סמן מניה אחת או כמה. בשיתוף יופיעו רק שם המניה והעסקה שהיא מוצעת לה (לונג או שורט, ואיזה מנוע). בלי מחירים, ציונים ותוכנית." }),
-        rows.length ? h("div", { class: "actions" }, allBtn, noneBtn, count) : null,
-        rows.length ? list : h("p", { class: "muted", text: "אין עכשיו מניות לונג או שורט במסך. אפשר לשנות את הסינון ולנסות שוב." }),
-        rows.length ? preview : null,
-        rows.length ? h("div", { class: "actions share-go" }, go) : null));
+        h("p", { class: "muted small", text: marked ? "כך זה ייראה אצל מי שיקבל. בלי מחירים, ציונים ותוכנית."
+          : "סמן מניה אחת או כמה. בשיתוף יופיעו שם המניה, לונג או שורט, ובקצרה למה המסנן בחר אותה. בלי מחירים, ציונים ותוכנית." }),
+        rows.length && !marked ? h("div", { class: "actions" }, allBtn, noneBtn, count) : null,
+        rows.length ? (marked ? null : list) : h("p", { class: "muted", text: "אין עכשיו מניות לונג או שורט במסך. אפשר לשנות את הסינון ולנסות שוב." }),
+        rows.length ? h("div", { class: "share-foot" }, h("label", { class: "chk small", "data-help": "share-pick" }, why, " עם סיבה קצרה: למה המסנן בחר כל מניה"), preview,
+          shareCan() ? h("div", { class: "actions share-go" }, go) : null, h("div", { class: "actions share-to" }, wa, cp)) : null));
     box.addEventListener("click", (ev) => { if (ev.target === box) close(); });
     document.addEventListener("keydown", onKey);
     document.body.append(box);
     refresh();
+    box.firstChild.focus({ preventScroll: true });
   }
+  // user 2026-12-22: "find the stocks that made a golden cross or a death cross today", frozen by him the same day until it is
+  // planned (crosses.ON in crosses.py): a scan carries no crosses, so there is no card
+  function crossesCard(cr, sum) {
+    if (!cr) return null;
+    const of = (kind) => cr.rows.filter((x) => x.kind === kind);
+    const list = (kind, word, cls) => h("div", { class: "cross-list" }, h("h2", { class: cls, text: word + " (" + of(kind).length + ")" }),
+      of(kind).length ? of(kind).map((x) => h("button", { type: "button", class: "cross-row", onclick: () => openExplorer({ symbol: x.symbol, market: x.market, name: x.name, crossView: true }) },
+        h("b", { class: "ltr", text: shownSymbol(x) }), h("span", { class: "muted small cross-name", text: x.name }),
+        h("span", { class: "num", dir: "ltr", text: fmtPrice(x.close, x.market) }),
+        x.change === null ? null : h("b", { class: "num " + (x.change < 0 ? "neg" : "up"), dir: "ltr", text: fmtSigned(x.change, 2) })))
+        : h("p", { class: "muted small", text: "לא היה ביום הזה." }));
+    const days = Object.entries(sum.as_of_by_market || {}).map(([m, d]) => marketLabel(m) + " " + fmtDate(d)).join(", ");
+    const box = h("details", { class: "card crosses", open: !!S.crossOpen },
+      h("summary", {}, h("b", { text: "✚ חיתוך זהב: " + of("golden").length + " · צלב מוות: " + of("death").length })),
+      h("p", { class: "muted small", text: "ממוצע 50 ימים חצה את ממוצע 200 ביום המסחר האחרון שנסגר (" + days + "). מעלה = חיתוך זהב, מטה = צלב מוות. נבדקו " +
+        fmtNum(cr.checked) + " מניות עם 201 ימי מסחר לפחות, בלי קשר למסננים. זה איתות איטי, ואינו המלצה. לחיצה על מניה פותחת את הגרף עם שני הממוצעים." }),
+      list("golden", "חיתוך זהב", "up"), list("death", "צלב מוות", "neg"));
+    box.addEventListener("toggle", () => { S.crossOpen = box.open; });
+    return box;
+  }
+  // the newest scan read the other chart than the one chosen now (not a scan opened from the history)
+  const oldChart = (run) => !!run && !S.viewing && (run.summary || {}).strategy === "pullback" && pbMode() && runWeek() !== scanWeek();
   function renderResults() {
     const root = $("#tab-results");
     const st = S.state, run = S.run;
@@ -5978,6 +7584,21 @@
     if (S.viewing) {
       out.push(h("div", { class: "banner info" }, "מוצגת סריקה קודמת מההיסטוריה.",
         h("button", { class: "btn sm", onclick: () => viewRun(null), text: "חזור לסריקה האחרונה" })));
+    } else if (oldChart(run)) {
+      // 2.126: after the switch between the weekly and the daily chart, say which one the results on the screen are of.
+      // 2.128: a list of the other chart is not today's list: it is folded until the scan of the chosen chart replaces it
+      const was = runWeek() ? "שבועי" : "יומי", now = scanWeek() ? "שבועי" : "יומי", shown = S.oldShown === run.id;
+      const fold = h("button", { type: "button", class: "btn" + (shown ? " sm" : ""), "data-help": "scan-frame", "aria-expanded": shown ? "true" : "false", "aria-label": shown ? "הסתר את הרשימה הישנה" : null, text: shown ? "הסתר" : "הצג את הרשימה הישנה (גרף " + was + ")",
+        onclick: () => { S.oldShown = shown ? null : run.id; renderResults(); } });
+      const go = S.scanning ? null : h("button", { type: "button", class: "btn primary" + (shown ? " sm" : ""), onclick: () => startScan("manual"), text: "סרוק עכשיו" });
+      if (shown) out.push(h("div", { class: "banner info" }, "זו רשימה ישנה, מהגרף ה" + was + ". הסריקה קוראת עכשיו רק את הגרף ה" + now + ".", go, fold));
+      else {
+        out.push(h("div", { class: "emptystate", "data-help": "scan-frame" }, h("h2", { text: S.scanning ? "סורק עכשיו את הגרף ה" + now : "צריך סריקה חדשה, של הגרף ה" + now }),
+          h("p", { text: (S.scanning ? "המניות יופיעו כאן בסוף הסריקה. " : "") + "הרשימה האחרונה" + (run.summary.as_of ? " (" + fmtDate(run.summary.as_of) + ")" : "") + " נמצאה על הגרף ה" + was + ", ולכן היא לא מוצגת כאן כרשימה של היום." }),
+          h("div", { class: "actions center" }, go, fold)));
+        root.replaceChildren(...out);
+        return;
+      }
     } else if (st.needs_scan && run && !S.scanning) {
       out.push(h("div", { class: "banner info" }, "יש יום מסחר חדש או שינוי בהגדרות מאז הסריקה האחרונה.",
         h("button", { class: "btn sm primary", onclick: () => startScan("manual"), text: "סרוק עכשיו" })));
@@ -5996,15 +7617,38 @@
     const facts = h("div", { class: "facts" });
     if (!sameDay) facts.append(...markets.map((m) => h("span", {}, marketLabel(m) + " ", num(fmtDate(byMarket[m], true)), "  ")));
     const sources = Object.values(sum.sources || {}).filter((v, i, a) => a.indexOf(v) === i).join(", ");
-    facts.append(h("span", {}, "נסרקו ", num(fmtNum((sum.counts || {}).with_data || 0)), " מניות", sources ? ", מקור הנתונים " + sources : "", "."));
-    if ((sum.reused_prices || []).length) facts.append(h("span", { class: "muted", text: " המחירים נלקחו מההורדה הקודמת, כי לא הסתיים יום מסחר חדש מאז." }));
+    const cn = sum.counts || {};
+    if (cn.checked === undefined) {            // a scan from before 2.117
+      facts.append(h("span", {}, "נסרקו ", num(fmtNum(cn.with_data || 0)), " מניות", sources ? ", מקור הנתונים " + sources : "", "."));
+    } else {
+      // 2.117, user 2026-12-22: "make sure it really scans all the stocks, as they are now": how many were checked on
+      // the last finished day, out of the lists, and why a scan was quick when it had nothing to download
+      facts.append(h("span", {}, "נבדקו ", num(fmtNum(cn.checked)), " מתוך ", num(fmtNum(cn.universe || 0)), " מניות, לפי הסגירה של יום המסחר האחרון", sources ? ". מקור הנתונים " + sources : "", "."));
+      if ((cn.universe || 0) - cn.checked > 0) facts.append(h("span", { class: "muted", text: " " + fmtNum(cn.universe - cn.checked) + " לא נבדקו (הפירוט ב\"מה קרה בסריקה\" למטה)." }));
+    }
+    const reusedAt = Object.values(sum.reused_at || {}).filter(Boolean).sort().pop();
+    if ((sum.reused_prices || []).length) facts.append(h("span", { class: "muted", text: markets.length && sum.reused_prices.length < markets.length
+      ? " המחירים של " + sum.reused_prices.map(marketLabel).join(", ") + " נלקחו מההורדה הקודמת, כי לא הסתיים שם יום מסחר חדש מאז."
+      : " הסריקה הייתה מהירה כי לא היה מה להוריד: מאז ההורדה הקודמת" + (reusedAt ? " (" + fmtDate(reusedAt, true) + " " + reusedAt.slice(11, 16) + ")" : "") + " לא הסתיים יום מסחר חדש, והמחירים לא יכלו להשתנות." }));
+    if (sum.formulas_wait) {       // 2.128: they are of daily candles, and the scan reads the weekly chart
+      facts.append(h("span", { class: "muted", "data-help": "fm-wait", text: sum.formulas_wait === 1 ? " נוסחה פעילה אחת של מנוע הגילוי ממתינה: היא קוראת גרף יומי." : " " + sum.formulas_wait + " נוסחאות פעילות של מנוע הגילוי ממתינות: הן קוראות גרף יומי." }));
+    }
+    if (sum.slim) {        // 2.117: an old scan keeps what it found, with its charts as a line (tidy.py)
+      facts.append(h("span", { class: "muted", text: " סריקה ישנה: נשמרו רק " + fmtNum(sum.slim.kept) + " המניות שהיא מצאה, והגרפים שלהן מוצגים כקו." }));
+    }
     out.push(h("div", { class: "daybar" },
-      h("h1", {}, "יום המסחר ", num(fmtDate(sum.as_of)), sum.as_of ? " (" + weekday(sum.as_of) + ")" : ""), facts));
+      h("h1", {}, "יום המסחר ", num(fmtDate(sum.as_of)), sum.as_of ? " (" + weekday(sum.as_of) + ")" : ""),
+      sum.strategy !== "pullback" ? null : h("span", { class: "chip frame-chip", "data-help": "scan-frame", text: sum.frame === "week" ? "גרף שבועי" : "גרף יומי",
+        "data-say": sum.frame === "week" ? "הסריקה הזו קראה את כל המסננים, לונג ושורט, על הגרף השבועי. השבוע שעוד לא נגמר נספר כמו שהוא עד הסגירה האחרונה, ולכן יש קריאה חדשה בכל יום, ואיתות של אמצע השבוע יכול להיעלם עד סופו. משנים ליומי ובחזרה בלשונית מסננים." : "הסריקה הזו קראה את המסננים על הגרף היומי. משנים לשבועי ובחזרה בלשונית מסננים." }), facts));
     if (S.live && S.liveFor === run.id && S.live.at) {
       const open = Object.values(S.live.markets || {}).filter((m) => m.open).map((m) => m.label);
       const at = String(S.live.at).slice(11, 16);
       out.push(h("div", { class: "livebox" }, h("span", { class: "dot" + (open.length ? " on" : "") }),
         open.length ? "מחירים חיים בזמן המסחר (" + open.join(", ") + "). עודכנו ב-" : "המסחר סגור כרגע. המחירים האחרונים נטענו ב-", num(at),
+        (() => {                                   // 2.117: where the US prices come from, and how old they are
+          const us = open.length ? (S.live.markets || {}).US : null;
+          return us && us.open && us.source ? h("span", { class: "muted small", text: us.delay ? " · ארה״ב: " + us.source + ", באיחור של כ-" + us.delay + " דקות" : " · ארה״ב: " + us.source + ", כמעט בזמן אמת" }) : null;
+        })(),
         h("button", { class: "btn link", onclick: () => { S.liveNext = 0; refreshLive(); }, text: "רענן מחירים" }),
         (S.live.problems || []).length ? h("span", { class: "neg", text: " " + S.live.problems.join(" ") }) : null));
     }
@@ -6012,6 +7656,8 @@
       out.push(h("details", { class: "banner notes" }, h("summary", { text: "⚠ " + sum.warnings.length + (sum.warnings.length === 1 ? " הערה מהסריקה" : " הערות מהסריקה") }),
         h("ul", {}, sum.warnings.map((w) => h("li", { text: w })))));
     }
+    const cross = crossesCard(sum.crosses, sum);
+    if (cross) out.push(cross);
     const F = S.rf = S.rf || { q: "", market: "", sector: "", fresh: false };
     const hid = new Set(run.hidden || []);
     let goneN = run.results.filter((r) => !hid.has(r.symbol) && goneOf(r)).length;
@@ -6025,9 +7671,9 @@
     const sectors = [...new Set(run.results.map((r) => r.sector_label || r.sector).filter(Boolean))].sort();
     const q = h("input", { type: "search", placeholder: "חיפוש מניה", value: F.q, style: "max-width:170px" });
     q.addEventListener("input", () => { F.q = q.value; clearTimeout(S.rfT); S.rfT = setTimeout(() => { renderResults(); const el = $("#tab-results input[type=search]"); if (el) { el.focus(); el.setSelectionRange(el.value.length, el.value.length); } }, 250); });
-    const mk = h("select", {}, [["", "כל השווקים"], ...markets.map((m) => [m, marketLabel(m)])].map(([v, l]) => h("option", { value: v, text: l, selected: v === F.market })));
+    const mk = h("select", { "aria-label": "שוק" }, [["", "כל השווקים"], ...markets.map((m) => [m, marketLabel(m)])].map(([v, l]) => h("option", { value: v, text: l, selected: v === F.market })));
     mk.addEventListener("change", () => { F.market = mk.value; renderResults(); });
-    const sc = h("select", {}, [["", "כל הענפים"], ...sectors.map((x) => [x, x])].map(([v, l]) => h("option", { value: v, text: l, selected: v === F.sector })));
+    const sc = h("select", { "aria-label": "ענף" }, [["", "כל הענפים"], ...sectors.map((x) => [x, x])].map(([v, l]) => h("option", { value: v, text: l, selected: v === F.sector })));
     sc.addEventListener("change", () => { F.sector = sc.value; renderResults(); });
     const fresh = h("label", { class: "small" }, h("input", { type: "checkbox", checked: F.fresh }), " רק חדשות");
     fresh.querySelector("input").addEventListener("change", (ev) => { F.fresh = ev.target.checked; renderResults(); });
@@ -6085,8 +7731,10 @@
           const opened = (res.opened || []).length, skipped = res.skipped || [];
           return (opened ? many(opened, "עסקה אחת נפתחה בסימולטור.", "נפתחו N עסקאות בסימולטור.") : "לא נפתחה אף עסקה.") +
             (skipped.length ? " לא נפתחו: " + skipped.map((x) => x.symbol + " (" + x.why + ")").join(", ") + "." : "") +
-            (opened ? " אפשר לעקוב בלשונית סימולטור." : "");
+            (opened ? " " + (res.warn || "אפשר לעקוב בלשונית סימולטור.") : "");
         } },
+      // 2.125, user 2026-12-23: the names, each with a very short reason, as text for a friend
+      { verb: "📤 שתף", danger: "plain", keep: true, run: (syms) => { shareResults(run, null, rows.filter((r) => syms.includes(r.symbol))); return null; } },
       // 2.108, user 2026-12-19: "from the results list, not only to the simulator - to the watch list too"
       { verb: "העבר לרשימת המעקב", danger: "plain",
         run: (syms) => api("/api/watch/add", { symbols: syms.join(" ") }),
@@ -6173,6 +7821,17 @@
   function field(label, input, hint) {
     return h("label", { class: "f" }, h("span", { text: label }), input, hint ? h("span", { class: "muted small", text: hint }) : null);
   }
+  // 2.110 (the audit, WCAG 1.3.1 / 4.1.2): a field in a settings row without a name of its own gets the row's label
+  function labelRows(root) {
+    root.querySelectorAll(".engrow, .setrow, .frow").forEach((row) => {
+      const lab = row.querySelector(".englabel, .setlabel, .flabel, label");
+      const name = lab ? lab.textContent.trim() : "";
+      if (!name) return;
+      row.querySelectorAll("input, select, textarea").forEach((x) => {
+        if (!x.getAttribute("aria-label") && !x.closest("label") && !x.id) x.setAttribute("aria-label", name);
+      });
+    });
+  }
   function numInput(obj, key, opts) {
     opts = opts || {};
     return h("input", { type: "number", class: opts.cls || "", value: obj[key] === undefined || obj[key] === null ? "" : obj[key],
@@ -6186,7 +7845,7 @@
     const st = S.state;
     if (!S.fdraft) S.fdraft = clone(st.filters);
     if (!S.edraft) S.edraft = clone({ engines: (st.settings || {}).engines || {}, entry_guard: (st.settings || {}).entry_guard || {}, entry_guard_short: (st.settings || {}).entry_guard_short || null });
-    const engs = engineCards(S.edraft, () => { S.edraft = null; renderFilters(); });
+    const engs = engineCards(S.edraft, () => { S.edraft = null; renderFilters(); }, () => renderFilters());   // the chart's switch keeps unsaved numbers
     const d = S.fdraft;
     const out = [];
     out.push(h("div", { id: "filter-errors" }));
@@ -6333,6 +7992,7 @@
       bo.open = !!S.boOpen;
       bo.addEventListener("toggle", () => { S.boOpen = bo.open; });
       root.replaceChildren(...engs, bo, filtersTransfer());
+      if (S.frameFocus) { S.frameFocus = false; const b = root.querySelector(".frame-opt.on"); if (b) b.focus({ preventScroll: true }); }
       updateShares();
       return;
     }
@@ -6444,7 +8104,12 @@
           (on ? "המסנן הופעל: " : "המסנן כובה: ") + it.label + ".");
         draw();
       };
-      const onCount = o.groups.reduce((a, g) => a + g.items.filter((i) => i.on).length, 0);
+      const core = o.groups.find((g) => g.id === "mine") || { items: [] }, others = o.groups.filter((g) => g.id !== "mine");
+      const onCount = others.reduce((a, g) => a + g.items.filter((i) => i.on).length, 0);
+      const coreOff = core.items.some((i) => !i.on && i.id !== "cover_vol");
+      // 2.119: what the 17-year test of 2,849 US stocks said of a condition
+      const rsLine = (r) => r ? h("span", { class: "cf-ev muted small" }, "ב-17 שנה: ", h("b", { class: (r.avg_r > 0 ? "up" : r.avg_r < 0 ? "neg" : "") + " num", text: rSigned(r.avg_r) }),
+        " לעסקה, מול ", num(rSigned(r.other_avg_r)), " בלי התנאי · ", num(String(r.n)), " עסקאות · ", Math.abs(r.z) < 2 ? "אין הבדל ברור" : r.z > 0 ? "עזר, אבל לא בוודאות" : "הזיק, אבל לא בוודאות") : null;
       const ex = o.exits.find((e) => e.on) || o.exits[0];
       const parts = [h("h2", { text: short ? "המסננים של הסריקה: שורט" : "המסננים של הסריקה" }),
         fixed ? null : sideSwitch(draw, "לכל צד רשימה משלו: מסנן שמופעל כאן חל רק על " + (short ? "השורט." : "הלונג.")),
@@ -6470,7 +8135,7 @@
           };
           const btn = h("button", { type: "button", class: "btn small primary", text: r.kind === "combo" ? "הכנס את השילוב" : "הפעל", onclick: () => {
             if (r.kind !== "combo") return go();
-            holder.replaceChildren(h("span", { class: "small", text: "המסננים הנוספים שפעילים עכשיו ייכבו, ויופעל רק השילוב הזה. להמשיך? " }),
+            holder.replaceChildren(h("span", { class: "small", text: "המסננים הנוספים שפעילים עכשיו ייכבו, והשילוב הזה יתווסף לתנאים של האסטרטגיה שלך (הוא נמדד בלעדיהם). להמשיך? " }),
               h("button", { type: "button", class: "btn small primary", text: "כן", onclick: go }), " ",
               h("button", { type: "button", class: "btn small", text: "לא", onclick: () => holder.replaceChildren(btn) }));
           } });
@@ -6480,21 +8145,34 @@
         if (o.recommend_more) rec.append(h("p", { class: "muted small", text: "ועוד " + o.recommend_more + " מסננים מסומנים \"מומלץ\" ברשימה למטה." }));
         box.append(rec);
       }
+      // 2.119, user 2026-12-22: the strategy as he defined it, on a card of its own - what always holds, and its switches
+      const mine = h("div", { class: "card cf-list", "data-help": "my-strategy" }, h("h3", { text: "האסטרטגיה שלך" }),
+        h("ul", { class: "truth" }, ...o.base.map((t) => h("li", { text: t })), h("li", { text: o.guard.text })),
+        h("p", { class: "muted small", text: "ועוד, לפי ההגדרה שלך. כל תנאי אפשר לכבות:" }));
+      for (const it of core.items) {
+        const sw = h("input", { type: "checkbox", checked: it.on, "aria-label": it.label, onchange: (ev) => setOn(it, ev.target.checked, ev.target) });
+        mine.append(h("label", { class: "cf-row" + (it.on ? " on" : "") }, sw,
+          h("span", { class: "cf-text" }, h("span", { class: "cf-label" }, it.label, " ", badge(it.advice)), evLine(it.evidence, true), rsLine(it.research),
+            it.id === "cover_vol" ? h("span", { class: "muted small", text: "כשהוא פעיל נשארות מעט מאוד מניות: ברוב הימים אף אחת. כשהוא כבוי, נפח ממוצע ומעלה מעלה את הציון." }) : null)));
+      }
+      mine.append(h("p", { class: "muted small", text: o.research_note }));
+      box.append(mine);
       // the additional conditions, by group
       const cards = h("div", { class: "card cf-list" }, h("h3", { text: "מסננים נוספים" }),
         h("p", { class: "muted small", text: "כל מסנן שתסמן מצמצם את ההמלצות למניות שעומדות בו. כמה מסננים ביחד משאירים מעט מניות, ובבדיקות גם מעט עסקאות לשפוט לפיהן." }));
-      for (const g of o.groups) {
+      for (const g of others) {
+        if (!g.items.length) continue;                     // 2.127: conditions of before that nobody has on
         cards.append(h("div", { class: "cf-group", text: g.title }));
         for (const it of g.items) {
           const sw = h("input", { type: "checkbox", checked: it.on, "aria-label": it.label, onchange: (ev) => setOn(it, ev.target.checked, ev.target) });
           cards.append(h("label", { class: "cf-row" + (it.on ? " on" : "") }, sw,
-            h("span", { class: "cf-text" }, h("span", { class: "cf-label" }, it.label, " ", badge(it.advice)), evLine(it.evidence, true))));
+            h("span", { class: "cf-text" }, h("span", { class: "cf-label" }, it.label, " ", badge(it.advice)), evLine(it.evidence, true), rsLine(it.research))));
         }
       }
       box.append(cards);
       // the exit: one of four
       const exits = h("div", { class: "card cf-list" }, h("h3", { text: "יציאה: יעד וסטופ" }),
-        h("p", { class: "muted small", text: "איפה הסטופ ואיפה היעד בכל תוכנית עסקה, בסימולטור ובהוראות לברוקר. ביציאה בממוצע 5 ימים אין יעד: בערב שהמניה נסגרת מעבר לממוצע מגיעה הודעה \"למכור מחר בפתיחה\" (בסימולטור, ובתיק שלי בעסקה שבחרת לה את היציאה הזו)." }));
+        h("p", { class: "muted small", text: "איפה הסטופ ואיפה היעד בכל תוכנית עסקה, בסימולטור ובהוראות לברוקר. ביציאה בממוצע " + (o.frame === "week" ? "5 שבועות" : "5 ימים") + " אין יעד: בערב שהמניה נסגרת מעבר לממוצע מגיעה הודעה \"למכור מחר בפתיחה\" (בסימולטור, ובתיק שלי בעסקה שבחרת לה את היציאה הזו)." }));
       for (const e of o.exits) {
         const rb = h("input", { type: "radio", name: "cf-exit", checked: e.on, onchange: async (ev) => {
           ev.target.disabled = true;
@@ -6508,7 +8186,8 @@
       // the filters together, the base, and the way back to the plain strategy
       const tail = h("div", { class: "card cf-list" }, h("h3", { text: yours + " ביחד" }));
       const m = o.mine;
-      if (!T) tail.append(h("p", { class: "small", text: "עוד לא הרצת בדיקת עבר, אז אין כאן מספרים ליד המסננים." }),
+      if (!T) tail.append(h("p", { class: "small", text: o.other_chart_test ? "בדיקת העבר האחרונה שלך קראה את הגרף ה" + (o.frame === "week" ? "יומי" : "שבועי") + ", ולכן המספרים שלה לא מוצגים כאן. כדאי להריץ אותה שוב: היא תקרא את הגרף ה" + (o.frame === "week" ? "שבועי." : "יומי.")
+        : o.old_limit_test ? "בדיקת העבר האחרונה שלך נעשתה כשכל תיקון הוגבל ל-10%, ולכן המספרים שלה לא מוצגים כאן. כדאי להריץ אותה שוב: עכשיו הגבול הוא לפי פיבונאצ'י בלבד." : "עוד לא הרצת בדיקת עבר, אז אין כאן מספרים ליד המסננים." }),
         h("div", { class: "actions" }, h("button", { type: "button", class: "btn small", text: "להרצת בדיקת עבר", onclick: () => { S.simTool = "past"; showTab("sim"); } })));
       else if (!T.fresh) tail.append(h("p", { class: "small", text: "בדיקת העבר האחרונה נוצרה בגרסה קודמת. כדאי להריץ אותה שוב, כדי שיופיעו כאן מספרים ליד כל מסנן." }),
         h("div", { class: "actions" }, h("button", { type: "button", class: "btn small", text: "להרצת בדיקת עבר", onclick: () => { S.simTool = "past"; showTab("sim"); } })));
@@ -6516,17 +8195,15 @@
         if (m && m.same) tail.append(h("p", { class: "small" }, "בבדיקת העבר (", num(fmtDate(T.at)), "): " + (short ? "איתותי השורט שעוברים את כל מסנני השורט שלך הרוויחו " : "המניות שעוברות את כל המסננים שלך הרוויחו "), h("b", { class: (m.avg_r > 0 ? "up" : "neg") + " num", text: rSigned(m.avg_r) }),
           " לעסקה, מול ", num(rSigned(m.other_avg_r || 0)), " בלעדיהם, על ", num(String(m.n)), " עסקאות · ", zWord(m.z, m.n), "."));
         else if (onCount) tail.append(h("p", { class: "small", text: "המסננים השתנו מאז בדיקת העבר האחרונה (" + fmtDate(T.at) + "), אז היא לא מודדת אותם ביחד. כדאי להריץ אותה שוב." }));
-        else tail.append(h("p", { class: "small", text: short ? "אין מסנני שורט נוספים פעילים: כל איתות שורט שעומד בתנאי הבסיס נרשם." : "אין מסננים נוספים פעילים: הסריקה ממליצה על כל תיקון שעומד בתנאי הבסיס." }));
+        else tail.append(h("p", { class: "small", text: short ? "אין מסנני שורט נוספים פעילים: כל איתות שורט שעומד באסטרטגיה שלך נרשם." : "אין מסננים נוספים פעילים: הסריקה ממליצה על כל תיקון שעומד באסטרטגיה שלך." }));
         tail.append(h("p", { class: "muted small", text: "המספרים ליד המסננים: מבדיקת העבר מ-" + fmtDate(T.at) + (T.stocks ? ", " + T.stocks + " מניות" : "") + ". להרצה חדשה: סימולטור ← בדיקת עבר." }));
       }
-      tail.append(h("details", { class: "more" }, h("summary", { text: "תנאי הבסיס (תמיד פעילים)" }),
-        h("ul", { class: "truth" }, ...o.base.map((t) => h("li", { text: t })))));
       const resetBox = h("div", { class: "actions" });
-      const resetBtn = h("button", { type: "button", class: "btn danger small", text: short ? "חזור לשורט הבסיסי" : "חזור לאסטרטגיה הבסיסית", onclick: () => resetBox.replaceChildren(
-        h("span", { class: "small", text: short ? "לכבות את כל מסנני השורט הנוספים ולהחזיר יעד 1:1 בשורט? (הלונג לא משתנה) " : "לכבות את כל המסננים הנוספים ולהחזיר יעד 1:1? " }),
-        h("button", { type: "button", class: "btn small danger", text: "כן", onclick: async () => { await rulesCall("/api/rules/reset", {}, short ? "חזרת לשורט הבסיסי." : "חזרת לאסטרטגיה הבסיסית."); draw(); } }), " ",
+      const resetBtn = h("button", { type: "button", class: "btn danger small", text: "חזור לאסטרטגיה שלי" + (short ? " (שורט)" : ""), onclick: () => resetBox.replaceChildren(
+        h("span", { class: "small", text: (short ? "לכבות את כל מסנני השורט הנוספים, להחזיר יעד 1:1 בשורט" : "לכבות את כל המסננים הנוספים, להחזיר יעד 1:1") + " ולהפעיל את התנאים של האסטרטגיה שלך" + (short ? "? (הלונג לא משתנה) " : "? ") }),
+        h("button", { type: "button", class: "btn small danger", text: "כן", onclick: async () => { await rulesCall("/api/rules/reset", {}, "חזרת לאסטרטגיה שלך" + (short ? " בשורט." : ".")); draw(); } }), " ",
         h("button", { type: "button", class: "btn small", text: "לא", onclick: () => resetBox.replaceChildren(resetBtn) })) });
-      if (onCount || ex.id !== "base") { resetBox.append(resetBtn); tail.append(resetBox); }
+      if (onCount || coreOff || ex.id !== "base") { resetBox.append(resetBtn); tail.append(resetBox); }
       box.append(tail);
     };
     draw();
@@ -6633,15 +8310,16 @@
   }
   function guideBody(text) {
     const box = h("div", { class: "g-body" });
+    const say = (x) => (/[+\u2212]\d|\dR/.test(x) ? richText(x) : [x]);           // a signed number inside Hebrew keeps its order
     for (const para of String(text || "").split(/\n\s*\n/)) {
       let ul = null;
       for (const line of para.split("\n")) {
         if (/^\s*[•\-\*] /.test(line)) {
           if (!ul) { ul = h("ul", {}); box.append(ul); }
-          ul.append(h("li", { text: line.replace(/^\s*[•\-\*] /, "") }));
+          ul.append(h("li", {}, ...say(line.replace(/^\s*[•\-\*] /, ""))));
         } else {
           ul = null;
-          if (line.trim()) box.append(h("p", { text: line.replace(/^#+ /, "") }));
+          if (line.trim()) box.append(h("p", {}, ...say(line.replace(/^#+ /, ""))));
         }
       }
     }
@@ -6851,44 +8529,79 @@
   // 2.83, user 2026-12-17: "the engines work by filters, so it's one category - merge what you added in Settings into
   // Filters, logically, organised by scan engine and its filters". The engines' card now lives in the Filters tab,
   // with its own draft (S.edraft) and its own save, which writes only the engines and the rule near the line.
-  function engineCards(d, onSaved) {
+  // 2.126, user 2026-12-23: "make the program, when it scans stocks by all the filters - all the longs and the shorts - look
+  // only at a weekly chart". One switch for all of them, at the top of the Filters tab; it saves at once.
+  function frameCard(onChange) {
+    const week = scanWeek(), card = h("div", { class: "card frame-card", "data-help": "scan-frame" });
+    const pick = async (frame, btn) => {
+      if ((frame === "week") === scanWeek()) return;
+      btn.disabled = true;
+      let res;
+      try { res = await api("/api/settings/frame", { frame }); } catch (e) { toast("השמירה נכשלה: " + e.message, true); btn.disabled = false; return; }
+      if (!res.ok) { toast(res.message || "השמירה נכשלה.", true); btn.disabled = false; return; }
+      Object.assign(S.state, { settings: res.settings, scan_frame: res.scan_frame, engine_params: res.engine_params, needs_scan: true });
+      if (S.sdraft) S.sdraft.scan_frame = res.scan_frame;
+      toast(res.message);
+      S.frameFocus = true;                       // the screen is drawn again: the keyboard stays where it was
+      onChange();
+    };
+    const opt = (frame, title, sub) => { const on = (frame === "week") === week;
+      const b = h("button", { type: "button", class: "frame-opt" + (on ? " on" : ""), "aria-pressed": on ? "true" : "false", "data-help": "scan-frame",
+        onclick: () => pick(frame, b) }, h("b", { text: title }), h("span", { text: sub })); return b; };
+    card.append(h("h2", { text: "על איזה גרף מסננים" }),
+      h("div", { class: "frame-pick" }, opt("week", "שבועי", "כל נר הוא שבוע"), opt("day", "יומי", "כל נר הוא יום")),
+      h("p", { class: "hint", text: week
+        ? "כל המסננים, לונג ושורט, קוראים רק את הגרף השבועי, גם את המגמה. השבוע שעוד לא נגמר נספר כמו שהוא עד הסגירה האחרונה, ולכן יש קריאה חדשה אחרי כל יום מסחר. הכניסה, הסטופ והיעד מתבצעים כרגיל, ביום המסחר הבא. גם הגרף של כל מניה נפתח בשבועי, ונוסחאות של מנוע הגילוי, שקוראות גרף יומי, ממתינות."
+        : "המסננים קוראים את הגרף היומי, ואת המגמה בגרף החודשי." }),
+      h("details", { class: "more" }, h("summary", { text: "מה הראתה הבדיקה על העבר?" }),
+        h("p", { class: "muted small" }, ...richText("בדקתי את ארבעת המנועים בשני הגרפים על מניות אמריקאיות, מ-2010 עד 11/12/2026, אחרי עלויות של 0.1% לעסקה. לונג: בשבועי +0.20R לעסקה, ביומי +0.05R. בשנתיים האחרונות +0.05R מול −0.08R. חלק גדול מהיתרון הוא עליית השוק והחזקה ארוכה יותר: מול מדד S&P 500 באותם ימים לא היה יתרון. שורט: בערך −0.13R בשניהם, כלומר הפסד. תוצאות העבר לא מבטיחות את העתיד.")),
+        h("p", { class: "muted small", text: "לונג מהגרף השבועי יכול להישאר פתוח עד 120 ימי מסחר, ושורט עד 30: כך יצא טוב יותר בבדיקה. לכל גרף מספרים משלו במנועים למטה, ובחזרה ליומי הכול כמו שהשארת." })));
+    return card;
+  }
+  function engineCards(d, onSaved, redraw) {
     const out = [];
+    out.push(frameCard(redraw || onSaved));
     d.engines = Object.assign({ enabled: ENGINE_ORDER.slice(), min_cap_us_musd: 2000, min_cap_ta_mils: 1000 }, d.engines || {});
     d.engines.params = d.engines.params || {};
+    d.engines.params_week = d.engines.params_week || {};
     // 2.84, user 2026-12-17: "what's missing is a support breakdown for a short, a touch of resistance and back down
     // for a short - with all their filters and options". Every short engine is its own engine: its own switch, its
     // own lines, its own rule near the line. Settings from before 2.84 had one set for both: the short starts as a copy.
     if (!Array.isArray(d.engines.enabled_short)) d.engines.enabled_short = (d.engines.enabled || []).slice();
     if (!d.engines.params_short || typeof d.engines.params_short !== "object") d.engines.params_short = clone(d.engines.params);
+    if (!d.engines.params_short_week || typeof d.engines.params_short_week !== "object") d.engines.params_short_week = clone(d.engines.params_week);
     const GD = { enabled: true, pct: 2, days: 60, mode: "flag", penalty: 50 };
     d.entry_guard_short = Object.assign({}, GD, d.entry_guard_short || d.entry_guard || {});
     d.entry_guard = Object.assign({}, GD, d.entry_guard || {});
-    const schema = (S.state || {}).engine_params || {};
+    const week = scanWeek();                    // 2.126: each chart its own numbers; the jump's are of days in both
+    const schema = ((S.state || {}).engine_params_by || {})[week ? "week" : "day"] || (S.state || {}).engine_params || {};
     const onSet = { long: new Set(d.engines.enabled || []), short: new Set(d.engines.enabled_short || []) };
-    const PKEY = { long: "params", short: "params_short" };
+    const PKEY = week ? { long: "params_week", short: "params_short_week" } : { long: "params", short: "params_short" };
+    const bagOf = (side, e) => d.engines[e === "spike" ? "params_short" : PKEY[side]];
     const SIDE_WORD = { long: "לונג", short: "שורט" };
     const inner = h("div", { class: "engset" });
     const card = h("div", { class: "card engcard", "data-help": "eng-settings" }, h("h2", { text: "מנועי הסריקה והמסננים שלהם" }), inner);
     const corr = {};                            // the correction engine's own filters, per side: built once, they save themselves
     const draw = () => {
       const side = S.engSide === "short" ? "short" : "long";
-      const e = S.engTab && ENGINE_ORDER.includes(S.engTab) ? S.engTab : "pullback";
+      const e = S.engTab && enginesOf(side).includes(S.engTab) ? S.engTab : "pullback";
       const on = onSet[side];
+      const hintOf = (sd, x) => engineHint(sd, x, week);
       const tabGroup = (sd) => h("div", { class: "engtabgroup" + (sd === side ? " cur" : "") },
         h("div", { class: "engtabhead", text: sd === "long" ? "מנועי לונג (קנייה)" : "מנועי שורט (מכירה בחסר)" }),
-        h("div", { class: "engtabs", role: "tablist", "aria-label": sd === "long" ? "מנועי לונג" : "מנועי שורט" }, ...ENGINE_ORDER.map((x) => {
+        h("div", { class: "engtabs", role: "tablist", "aria-label": sd === "long" ? "מנועי לונג" : "מנועי שורט" }, ...enginesOf(sd).map((x) => {
           const cur = sd === side && x === e, isOn = onSet[sd].has(x);
           return h("button", { type: "button", role: "tab", class: (cur ? "on" : "") + (isOn ? "" : " off") + " side-" + sd, "aria-selected": cur ? "true" : "false",
-            "data-help": "eng-" + x, "data-say": "מנוע " + SIDE_WORD[sd] + ": " + ENGINE_NAME[sd][x] + ". " + ENGINE_HINT[sd][x] + " " + (isOn ? "● = המנוע פעיל ומביא תוצאות בכל סריקה." : "○ = המנוע כבוי ולא מביא תוצאות.") + " לכל מנוע, בלונג ובשורט, הגדרות משלו. נגיעה בלשונית פותחת אותן.",
+            "data-help": "eng-" + x, "data-say": "מנוע " + SIDE_WORD[sd] + ": " + ENGINE_NAME[sd][x] + ". " + hintOf(sd, x) + " " + (isOn ? "● = המנוע פעיל ומביא תוצאות בכל סריקה." : "○ = המנוע כבוי ולא מביא תוצאות.") + " לכל מנוע, בלונג ובשורט, הגדרות משלו. נגיעה בלשונית פותחת אותן.",
             onclick: () => { S.engSide = sd; S.engTab = x; draw(); } }, h("span", { text: ENGINE_NAME[sd][x] }), h("span", { class: "dot", text: isOn ? "●" : "○" }));
         })));
-      const sw = h("label", { class: "switch", "data-help": "eng-switch", "data-say": (on.has(e) ? "המנוע " + ENGINE_NAME[side][e] + " פעיל: בכל סריקה הוא מחפש עסקאות " + SIDE_WORD[side] + ", והן מופיעות בתוצאות בחלק משלו." : "המנוע " + ENGINE_NAME[side][e] + " כבוי: הסריקה לא מחפשת את התבנית שלו.") + " זה לא משנה את המנוע המקביל ב" + (side === "long" ? "שורט" : "לונג") + ". השינוי נכנס לתוקף אחרי \"שמור את הגדרות המנועים\" ובסריקה הבאה. כיבוי מנוע לא מוחק את ההגדרות שלו." }, h("input", { type: "checkbox", checked: on.has(e), onchange: (ev) => {
+      const sw = h("label", { class: "switch", "data-help": "eng-switch", "data-say": (on.has(e) ? "המנוע " + ENGINE_NAME[side][e] + " פעיל: בכל סריקה הוא מחפש עסקאות " + SIDE_WORD[side] + ", והן מופיעות בתוצאות בחלק משלו." : "המנוע " + ENGINE_NAME[side][e] + " כבוי: הסריקה לא מחפשת את התבנית שלו.") + (e === "spike" ? "" : " זה לא משנה את המנוע המקביל ב" + (side === "long" ? "שורט" : "לונג") + ".") + " השינוי נכנס לתוקף אחרי \"שמור את הגדרות המנועים\" ובסריקה הבאה. כיבוי מנוע לא מוחק את ההגדרות שלו." }, h("input", { type: "checkbox", checked: on.has(e), onchange: (ev) => {
         if (ev.target.checked) on.add(e); else on.delete(e);
-        d.engines[side === "short" ? "enabled_short" : "enabled"] = ENGINE_ORDER.filter((x) => on.has(x)); draw(); } }),
+        d.engines[side === "short" ? "enabled_short" : "enabled"] = enginesOf(side).filter((x) => on.has(x)); draw(); } }),
         h("span", { text: on.has(e) ? "המנוע פעיל" : "המנוע כבוי" }));
       const head = h("div", { class: "enghead2" },
         h("div", {}, h("h3", { text: ENGINE_NAME[side][e] }), h("div", { class: "muted small", text: side === "long" ? "מנוע לונג: קנייה" : "מנוע שורט: מכירה בחסר" })), sw);
-      const what = h("p", { class: "engwhat", text: ENGINE_HINT[side][e], "data-help": "eng-" + e, "data-say": "מה המנוע מחפש: " + ENGINE_HINT[side][e] });
+      const what = h("p", { class: "engwhat", text: hintOf(side, e), "data-help": "eng-" + e, "data-say": "מה המנוע מחפש: " + hintOf(side, e) });
       const g = side === "short" ? d.entry_guard_short : d.entry_guard;
       const up = side === "long";
       let body;
@@ -6903,8 +8616,8 @@
             h("div", { class: "engrow", "data-say": "קרוב = עד " + g.pct + "% מהקו. " + (up ? "סגירה עד " + g.pct + "% מתחת לשיא של " + g.days + " הימים. דוגמה: שיא 100 = כל סגירה בין " + fmtNum(100 - Number(g.pct || 0), 1) + " ל-100 נחשבת קרובה." : "סגירה עד " + g.pct + "% מעל השפל של " + g.days + " הימים. דוגמה: שפל 100 = כל סגירה בין 100 ל-" + fmtNum(100 + Number(g.pct || 0), 1) + " נחשבת קרובה.") + " מספר גבוה יותר תופס יותר מניות. ברירת המחדל 2." },
               h("div", { class: "engtext" }, h("div", { class: "englabel", text: "קרוב = עד כמה % מהקו" }), h("div", { class: "muted small", text: "ברירת מחדל 2." })),
               h("div", { class: "engval" }, numInput(g, "pct", { min: 0.5, max: 10, step: 0.5, cls: "num" }))),
-            h("div", { class: "engrow", "data-say": "הקו = " + (up ? "השיא הגבוה ביותר" : "השפל הנמוך ביותר") + " של " + g.days + " ימי המסחר האחרונים. 60 = כ-3 חודשים. תקופה ארוכה יותר = קו משמעותי יותר. ברירת המחדל 60." },
-              h("div", { class: "engtext" }, h("div", { class: "englabel", text: up ? "הקו = השיא של כמה ימים" : "הקו = השפל של כמה ימים" }), h("div", { class: "muted small", text: "ברירת מחדל 60, כ-3 חודשים." })),
+            h("div", { class: "engrow", "data-say": "הקו = " + (up ? "השיא הגבוה ביותר" : "השפל הנמוך ביותר") + " של " + g.days + " ימי המסחר האחרונים. 60 = כ-3 חודשים" + (week ? ", שהם 12 נרות בגרף השבועי" : "") + ". תקופה ארוכה יותר = קו משמעותי יותר. ברירת המחדל 60." },
+              h("div", { class: "engtext" }, h("div", { class: "englabel", text: up ? "הקו = השיא של כמה ימים" : "הקו = השפל של כמה ימים" }), h("div", { class: "muted small", text: "ברירת מחדל 60, כ-3 חודשים" + (week ? " (12 נרות שבועיים)." : ".") })),
               h("div", { class: "engval" }, numInput(g, "days", { min: 20, max: 250, step: 5, cls: "num" }))),
             h("div", { class: "engrow", "data-say": g.mode === "drop" ? "מה קורה לעסקה כזו: היא יורדת מהרשימה ולא מופיעה בכלל." : "מה קורה לעסקה כזו: היא נשארת ברשימה עם תגית אדומה \"" + (up ? "קרובה להתנגדות" : "קרובה לתמיכה") + "\", הציון הכולל שלה יורד ב-" + g.penalty + " נקודות, ולא נשלחת עליה התראה ולא נפתחת עליה עסקה בסימולטור." },
               h("div", { class: "engtext" }, h("div", { class: "englabel", text: "מה עושים עם עסקה כזו" }), h("div", { class: "muted small", text: "ברירת מחדל: מסמנים ומורידים ציון, כדי שתראה למה." })),
@@ -6921,18 +8634,18 @@
         const cf = d.engines.confirm_pullback;
         const confirmBox = h("div", { class: "enggroup", "data-help": "eng-confirm" }, h("div", { class: "enggroup-t", text: "נר אישור" }),
           h("div", { class: "engrows" },
-            h("div", { class: "engrow", "data-say": cf[side] ? "פעיל: נר " + (up ? "ירוק גדול" : "אדום גדול") + " של חזרה עוד לא נותן עסקה. המניה מסומנת \"ממתינה לנר אישור\", והעסקה מופיעה רק אם גם יום המסחר שאחריו נסגר " + (up ? "ירוק" : "אדום") + ", אפילו קטן. הכניסה במחיר הסגירה של יום האישור."
-              : "כבוי (ברירת המחדל): העסקה מופיעה כבר ביום של נר החזרה, כמו עד עכשיו. בכל מקרה הסימולטור רושם לכל עסקה אם היום שאחריה נסגר בכיוון שלה, ובלשונית מה עבד אפשר להשוות בין שתי הקבוצות לפני שמחליטים." },
+            h("div", { class: "engrow", "data-say": cf[side] ? "פעיל: נר " + (up ? "ירוק גדול" : "אדום גדול") + " של חזרה עוד לא נותן עסקה. המניה מסומנת \"ממתינה לנר אישור\", והעסקה מופיעה רק אם גם " + (week ? "השבוע" : "יום המסחר") + " שאחריו " + (week ? "" : "נסגר ") + (up ? "ירוק" : "אדום") + ", אפילו קטן. הכניסה במחיר הסגירה של יום האישור."
+              : "כבוי (ברירת המחדל): העסקה מופיעה כבר " + (week ? "בשבוע" : "ביום") + " של נר החזרה. בכל מקרה הסימולטור רושם לכל עסקה אם היום שאחריה נסגר בכיוון שלה, ובלשונית מה עבד אפשר להשוות בין שתי הקבוצות לפני שמחליטים." },
               h("div", { class: "engtext" }, h("div", { class: "englabel", text: "לחכות לנר אישור" }),
-                h("div", { class: "muted small", text: "אחרי נר החזרה, לחכות שגם היום הבא ייסגר " + (up ? "ירוק" : "אדום") + ", אפילו קטן. ברירת מחדל: כבוי." })),
+                h("div", { class: "muted small", text: "אחרי נר החזרה, לחכות שגם " + (week ? "השבוע הבא יהיה " : "היום הבא ייסגר ") + (up ? "ירוק" : "אדום") + ", אפילו קטן. ברירת מחדל: כבוי." })),
               h("div", { class: "engval" }, h("input", { type: "checkbox", checked: !!cf[side], "aria-label": "לחכות לנר אישור", onchange: (ev) => { cf[side] = ev.target.checked; draw(); } })))));
         S.side = side;                            // the filters below act on the side of this tab
         body = h("div", {}, near, confirmBox,
           h("div", { class: "enggroup", "data-help": "eng-pullback" }, h("div", { class: "enggroup-t", text: up ? "המסננים של תיקון וחזרה בלונג" : "המסננים של תיקון וחזרה בשורט" }),
-            h("p", { class: "muted small", text: "המסננים והיציאה של המנוע הזה נשמרים מיד כשמסמנים. לשורט רשימה נפרדת מהלונג. מה רואים ברשימה (ימי תיקון, עומק, נר החזרה) קובעים במסך התוצאות, ב\"⚙ סינון\"." }),
+            h("p", { class: "muted small", text: "המסננים והיציאה של המנוע הזה נשמרים מיד כשמסמנים. לשורט רשימה נפרדת מהלונג. מה רואים ברשימה (" + (week ? "שבועות" : "ימי") + " תיקון, עומק, נר החזרה) קובעים במסך התוצאות, ב\"⚙ סינון\"." }),
             corr[side] || (corr[side] = correctionFilters(side))));
       } else {
-        const bag = d.engines[PKEY[side]];
+        const bag = bagOf(side, e), jump = e === "spike";
         const P = bag[e] = Object.assign({}, bag[e] || {});
         const rows = (schema[e] || []).map((p) => {
           const val = P[p.key] === undefined || P[p.key] === null ? p.default : P[p.key];
@@ -6942,27 +8655,35 @@
           inp.addEventListener("input", () => {
             if (inp.value === "") { delete P[p.key]; } else P[p.key] = Number(inp.value);
             const now = P[p.key] === undefined ? p.default : P[p.key], ch = Number(now) !== Number(p.default);
-            row.setAttribute("data-say", paramSay(e, p, now, side));
+            row.setAttribute("data-say", paramSay(e, p, now, side, week));
             def.className = "engdef" + (ch ? " changed" : ""); def.textContent = ch ? "שונה · ברירת מחדל " + p.default : "ברירת מחדל";
             row.classList.toggle("changed", ch);
           });
-          const row = h("div", { class: "engrow" + (changed ? " changed" : ""), "data-help": "eng-" + e, "data-say": paramSay(e, p, val, side) },
-            h("div", { class: "engtext" }, h("div", { class: "englabel", text: sideLabel(p.label, side) }), h("div", { class: "muted small", text: sideLabel(p.help, side) })),
+          const row = h("div", { class: "engrow" + (changed ? " changed" : ""), "data-help": "eng-" + e, "data-say": paramSay(e, p, val, side, week) },
+            h("div", { class: "engtext" }, h("div", { class: "englabel", text: engLabel(e, p.label, side) }), h("div", { class: "muted small", text: engLabel(e, p.help, side) })),
             h("div", { class: "engval" }, inp, def));
           return row;
         });
-        const split = rows.length - 3;              // the last three are the trade's build (stop, target, risk)
+        const split = rows.length - (jump ? 5 : 3); // the last three are the trade's build (stop, target, risk); the jump's, five
+        // 2.126: what a person should know before turning the jump's engine on
+        const about = !jump ? null : h("div", { class: "spike-about", "data-help": "eng-spike" },
+          h("p", { text: "הרעיון הפוך משאר השורטים: הם מוכרים מניה חלשה אחרי נר אדום, והיא קופצת בחזרה. המנוע הזה מחכה לקפיצה, ומוכר לתוכה." }),
+          h("ul", {}, h("li", {}, ...richText(spikeTested())),
+            h("li", { text: "ברוב הימים אין לו עסקאות: היו 14 ימים כאלה ב-2025 ו-30 ב-2026, ובימים כאלה יש הרבה מניות ביחד. ימים אחרים נתנו בערך אפס." }),
+            h("li", { text: "בערך אחת מכל שש פקודות מתמלאת. מי שלא מתמלאת באותו יום מתבטלת." }),
+            h("li", { text: "הוא קורא נרות יומיים גם כשהסריקה שבועית. על נרות שבועיים בדקתי אותו והוא חלש מדי." }),
+            h("li", { text: "לא נמדדה עמלת ההשאלה, והברוקר צריך שתהיה לו המניה להשאיל. בגלל שהרבה מניות נכנסות באותו יום, כולן יכולות להפסיד ביחד: כדאי סיכון קטן לכל אחת." })));
         const pbName = ENGINE_NAME[side].pullback;
         const guardNote = e === "bounce" ? h("p", { class: "muted small", "data-help": "eng-guard",
           "data-say": "גם על המנוע הזה חל הכלל \"" + (up ? "לונג ליד התנגדות" : "שורט ליד תמיכה") + "\": " + (g.enabled ? (g.mode === "drop" ? "עסקה קרובה לקו יורדת מהרשימה." : "עסקה קרובה לקו מסומנת והציון שלה יורד ב-" + g.penalty + ".") : "עכשיו הכלל כבוי.") + " משנים אותו בלשונית " + pbName + ", כי זה כלל אחד לשני המנועים של ה" + SIDE_WORD[side] + ".",
           text: "כלל הקו (" + (up ? "לונג ליד התנגדות" : "שורט ליד תמיכה") + ") חל גם כאן. משנים אותו בלשונית " + pbName + ". עכשיו: " + (g.enabled ? (g.mode === "drop" ? "מורידים מהרשימה" : "מסמנים ומורידים " + g.penalty + " מהציון") : "כבוי") + "." }) : null;
-        body = h("div", {}, guardNote,
+        body = h("div", {}, guardNote, about,
           h("div", { class: "enggroup" }, h("div", { class: "enggroup-t", text: "מה נחשב תבנית", "data-help": "eng-groups", "data-say": "מה נחשב תבנית: השורות שקובעות אילו מניות המנוע " + ENGINE_NAME[side][e] + " מוצא. החמרה כאן = פחות מניות ברשימה, ובדרך כלל תבניות נקיות יותר." }), h("div", { class: "engrows" }, ...rows.slice(0, split))),
-          h("div", { class: "enggroup" }, h("div", { class: "enggroup-t", text: "בניית העסקה", "data-help": "eng-groups", "data-say": "בניית העסקה: איפה הסטופ, איפה היעד, ומה הסיכון המקסימלי, לכל מניה שהמנוע " + ENGINE_NAME[side][e] + " מצא. השורות האלה לא משנות אילו מניות נמצאות, חוץ מ\"סיכון מקסימלי\", שמוריד מניות שהסטופ שלהן רחוק מדי." }), h("div", { class: "engrows" }, ...rows.slice(split))),
-          h("div", { class: "actions" }, h("button", { type: "button", class: "btn small", text: "↺ חזרה לברירות המחדל של המנוע", "data-help": "eng-" + e, "data-say": "מחזיר את כל השורות של המנוע " + ENGINE_NAME[side][e] + " לברירות המחדל (המבנה המומלץ), ומוחק רק את השינויים שלך במנוע הזה. מנועים אחרים, וגם המנוע המקביל ב" + (up ? "שורט" : "לונג") + ", לא משתנים. נשמר אחרי \"שמור את הגדרות המנועים\".", onclick: () => { delete d.engines[PKEY[side]][e]; draw(); } })));
+          h("div", { class: "enggroup" }, h("div", { class: "enggroup-t", text: "בניית העסקה", "data-help": "eng-groups", "data-say": (jump ? "בניית העסקה: באיזה מחיר מוכרים, איפה הסטופ, איך יוצאים, ומה הסיכון המקסימלי, לכל מניה שהמנוע " : "בניית העסקה: איפה הסטופ, איפה היעד, ומה הסיכון המקסימלי, לכל מניה שהמנוע ") + ENGINE_NAME[side][e] + " מצא. השורות האלה לא משנות אילו מניות נמצאות, חוץ מ\"סיכון מקסימלי\", שמוריד מניות שהסטופ שלהן רחוק מדי." }), h("div", { class: "engrows" }, ...rows.slice(split))),
+          h("div", { class: "actions" }, h("button", { type: "button", class: "btn small", text: "↺ חזרה לברירות המחדל של המנוע", "data-help": "eng-" + e, "data-say": "מחזיר את כל השורות של המנוע " + ENGINE_NAME[side][e] + " לברירות המחדל (המבנה המומלץ), ומוחק רק את השינויים שלך במנוע הזה" + (jump ? "" : ", בגרף ה" + (week ? "שבועי" : "יומי")) + ". מנועים אחרים לא משתנים. נשמר אחרי \"שמור את הגדרות המנועים\".", onclick: () => { delete bagOf(side, e)[e]; draw(); } })));
       }
       inner.replaceChildren(
-        h("p", { class: "hint", text: "כל מנוע מחפש סוג אחר של עסקה ומביא רשימה משלו. יש ארבעה מנועי לונג וארבעה מנועי שורט, ולכל אחד הגדרות ומסננים משלו. בחר מנוע כדי לראות ולשנות את ההגדרות שלו. שינוי נכנס לתוקף אחרי \"שמור את הגדרות המנועים\" ובסריקה הבאה." }),
+        h("p", { class: "hint", text: "כל מנוע מחפש סוג אחר של עסקה ומביא רשימה משלו. יש ארבעה מנועי לונג וחמישה מנועי שורט, ולכל אחד הגדרות ומסננים משלו. בחר מנוע כדי לראות ולשנות את ההגדרות שלו. שינוי נכנס לתוקף אחרי \"שמור את הגדרות המנועים\" ובסריקה הבאה." }),
         tabGroup("long"), tabGroup("short"), h("div", { class: "engpanel side-" + side }, head, what, body),
         h("div", { class: "enggroup", "data-help": "eng-caps" }, h("div", { class: "enggroup-t", text: "לכל המנועים: רק חברות גדולות" }),
           h("div", { class: "engrows" },
@@ -6970,6 +8691,7 @@
               h("div", { class: "engval" }, numInput(d.engines, "min_cap_us_musd", { min: 0, step: 100, cls: "num" }))),
             h("div", { class: "engrow", "data-say": "שווי שוק מינימלי בת\"א: " + (d.engines.min_cap_ta_mils || 0) + " מיליון שקל. מניה בתל אביב של חברה קטנה מזה לא נכנסת לאף מנוע, לונג או שורט. 0 = בלי גבול. ברירת המחדל 1,000 = מיליארד שקל." }, h("div", { class: "engtext" }, h("div", { class: "englabel", text: "שווי שוק מינימלי בת\"א (מיליון ₪)" }), h("div", { class: "muted small", text: "1,000 = מיליארד שקל." })),
               h("div", { class: "engval" }, numInput(d.engines, "min_cap_ta_mils", { min: 0, step: 100, cls: "num" }))))));
+      labelRows(inner);
     };
     draw();
     out.push(card);
@@ -6991,6 +8713,11 @@
     const el = h("p", { class: "muted small", text: "" });
     api("/api/news/av").then((r) => {
       if (!r || !r.key) { el.textContent = "אין מפתח: הסיווג לפי מילים בכותרת."; return; }
+      if (r.paused_until) {            // 2.117: the service answers that these news need a paid plan
+        el.textContent = "המפתח שמור, אבל Alpha Vantage עונה שהחדשות דורשות מנוי בתשלום. בינתיים הציון קורא כותרות מ-Yahoo ומ-Alpaca. ננסה שוב ב-"
+          + fmtDate(r.paused_until, true) + ".";
+        return;
+      }
       el.textContent = "המפתח שמור. היום נוצלו " + (r.used || 0) + " מתוך " + r.per_day + " בקשות." + (r.stopped ? " " + r.stopped : "");
     }).catch(() => {});
     return el;
@@ -7058,6 +8785,12 @@
     }
     grid.append(field("נתוני חברה (פונדמנטלי)", h("select", { onchange: (ev) => { d.data.fundamentals = ev.target.value; } },
       provs.filter((p) => p.supports_fundamentals).map((p) => h("option", { value: p.id, selected: d.data.fundamentals === p.id, text: p.label })))));
+    // 2.117, user 2026-12-22: the live price in New York almost in real time, the scans from their own source
+    d.data.live = d.data.live || {};
+    grid.append(field("מחיר חי בארה״ב", h("select", { onchange: (ev) => { d.data.live.US = ev.target.value; } },
+      [["auto", "אוטומטי: Yahoo כשהמקור של הסריקה מאחר"], ["yahoo", "Yahoo (כמעט בזמן אמת)"], ["scan", "אותו מקור כמו הסריקה"]]
+        .map(([v, t]) => h("option", { value: v, selected: (d.data.live.US || "auto") === v, text: t }))),
+      "הסריקות ממשיכות מהמקור שבחרת למעלה. ב-Alpaca החינמי המחיר מאחר בכ-16 דקות"));
     grid.append(field("כמה ימים אחורה לטעון", numInput(d.data, "history_days", { min: 200, max: 3000, step: 10 }), "ימים בלוח השנה. 420 מספיקים למסננים הקיימים"));
     d.data.benchmarks = d.data.benchmarks || {};
     for (const m of Object.keys(st.markets || {})) {
@@ -7452,6 +9185,7 @@
         ". מסננים חדשים נכנסים לתיקייה plugins/filters, ומקורות נתונים חדשים לתיקייה plugins/providers.")));
 
     out.push(updateCard());
+    out.push(diagCard());
     if (S.state.android) out.push(appUpdateCard(d));
     if ((st.security || {}).android) out.push(securityCard());
 
@@ -7480,6 +9214,7 @@
       "התראות לוואטסאפ": onoff((nt.whatsapp || {}).enabled),
       "התראות במייל": onoff((nt.email || {}).enabled),
       "אבטחה": securityBrief(),
+      "דוח אבחון": "קובץ עם מצב התוכנה, לשליחה בצ'אט",
     };
   }
   function securityBrief() {               // 2.66: the folded Security card's one line
@@ -7666,6 +9401,15 @@
     return h("div", { class: "card" }, h("h2", { text: "עדכון התוכנה" }),
       h("p", { class: "hint" }, "גרסה מותקנת: ", num(st.version), ". כשיוצאת גרסה חדשה, מקבלים ממני קובץ zip ובוחרים אותו כאן. אין צורך להסיר ולהתקין מחדש."),
       drop, picker, box, h("div", { class: "actions" }, msg, back));
+  }
+  // 2.115: one file with the state of the app, to send to Claude (user 2026-12-22: "שתהיה לך גישה לאפליקציה")
+  function diagCard() {
+    const link = exportLink("/api/export.csv?diag=1", "yair-trade-diagnostic.csv", S.state.android ? "צור דוח ושתף" : "צור דוח והורד");
+    link.classList.remove("small"); link.classList.add("primary");
+    return h("div", { class: "card", "data-help": "diag-report" }, h("h2", { text: "דוח אבחון" }),
+      h("p", { class: "hint", text: "קובץ אחד עם מצב התוכנה: הגרסה, ההגדרות והמסננים של הלונג ושל השורט, צירופי המסננים וההחזרות שנעשו מהם, עסקאות הסימולטור, תוצאות ההמלצות מלוח התוצאות ומהמעקב קדימה, תקינות מסד הנתונים והשורות האחרונות ביומן. שולחים אותו בצ'אט, ושם אפשר לבדוק מה קורה באפליקציה וכמה העסקאות שהיא מוצאת שוות." }),
+      h("p", { class: "muted small", text: "בלי פרטים אישיים: בלי טוקנים, סיסמאות, מפתחות, כתובות מייל ומספרי טלפון. במקומם כתוב רק אם הם מוגדרים." }),
+      h("div", { class: "actions" }, link));
   }
   async function setDemo(on) {
     const settings = clone(S.state.settings);
@@ -8143,7 +9887,7 @@
       if (isOpen) cardBox.append(alertCard(it, mk));
       const body = h("div", { class: "alertbody" },
         h("div", { class: "alerttop" },
-          fresh ? h("span", { class: "unread-dot", "aria-label": "לא נקראה", title: "לא נקראה" }) : null,
+          fresh ? h("span", { class: "unread-dot", role: "img", "aria-label": "לא נקראה", title: "לא נקראה" }) : null,
           h("span", { class: "alerticon" + (simResultOf(it) ? " res-" + simResultOf(it) : ""), "aria-hidden": "true", text: ALERT_ICON[it.kind] || (it.kind === "hot" ? "🔥" : "🔔") }),
           simResultOf(it) ? h("span", { class: "chip " + (simResultOf(it) === "win" ? "up" : "neg"), text: simResultOf(it) === "win" ? "נסגרה ברווח" : "נסגרה בהפסד" }) : null,
           it.symbol ? h("button", { type: "button", class: "linkbtn ltr alertsym", text: shownSymbol({ symbol: it.symbol, market: mk }), onclick: () => openStock(it.symbol) }) : h("b", { text: kind }),
@@ -8179,7 +9923,7 @@
     alertsBadge(totalUnread);
     setTimeout(alertSince, 1500);
     clearInterval(S.alertsTimer);
-    S.alertsTimer = setInterval(() => { if (S.tab !== "alerts") { clearInterval(S.alertsTimer); return; } alertSince(); }, 20000);
+    S.alertsTimer = setInterval(() => { if (S.tab !== "alerts") { clearInterval(S.alertsTimer); return; } if (!document.hidden) alertSince(); }, 20000);
   }
   // 2.102, user 2026-12-18: an alert counts as read once it has been on the screen, even only scrolled past,
   // without tapping it. The ids go to the app together, and the counts on the tiles are drawn again once the
@@ -8338,7 +10082,14 @@
     toast(parts.join(" · "));
   }
   window.ytRing = ring;
+  // 2.116: while the app is not on the screen (another app in front, the phone locked, another browser tab) the check
+  // runs every 5 minutes instead of every 10 seconds - often enough for the computer's program, which stops itself
+  // after 45 minutes without a word from a window - and coming back checks at once.
+  const POLL_HIDDEN_MS = 5 * 60 * 1000;
+  function schedulePoll(ms) { clearTimeout(S.pollTimer); S.pollTimer = setTimeout(poll, ms); }
   async function poll() {
+    if (S.polling) return;                     // one check at a time
+    S.polling = true;
     try {
       const sres = await api("/api/status");
       if (S.gone) { S.gone = false; await reloadState(); await reloadRun(); render(); }
@@ -8369,8 +10120,10 @@
       }
     } catch (e) {
       if (!S.gone) { S.gone = true; render(); }
+    } finally {
+      S.polling = false;
     }
-    setTimeout(poll, S.scanning ? 1000 : 10000);
+    schedulePoll(document.hidden ? POLL_HIDDEN_MS : (S.scanning ? 1000 : 10000));
   }
   // ------------------------------------------------------------- activation
   function renderLock(lic, message) {
@@ -8527,6 +10280,7 @@
     const minMonths = (((S.run || {}).summary || {}).pullback || {}).months || 3;
     // 2.79: a stock several engines found: the row the screen shows (its group and engine), else the first
     const r = mine.find((x) => x.group && x.group !== "formula" && pbPass(x, Object.assign({}, pbState(), { group: x.group }), minMonths)) || mine[0];
+    if (r && oldChart(S.run)) S.oldShown = S.run.id;              // 2.128: a stock of the folded list was asked for by name
     if (r && r.group) {
       const P = pbState();
       P.group = r.group;
@@ -8627,6 +10381,7 @@
     document.addEventListener("visibilitychange", () => {
       if (document.hidden) return;
       S.lastTouch = Date.now();                    // coming back to the app is using it
+      if (!S.polling) poll();                      // 2.116: what happened while away, at once
       if (Date.now() - S.simAt > 120000) simAuto();
       autoTick();
     });
@@ -8637,7 +10392,7 @@
     } else {
       refreshLive();
     }
-    setTimeout(poll, 1000);
+    schedulePoll(1000);
   }
   document.addEventListener("DOMContentLoaded", init);
 })();
